@@ -30,11 +30,12 @@ const pages = [
   { id: 'approval', label: 'Approval', group: 'Utama', any: ['approvals.view'], badge: true },
   { id: 'mutations', label: 'Mutasi Kas', group: 'Laporan', any: ['mutations.view_self', 'mutations.view_all'] },
   { id: 'activity', label: 'Aktivitas', group: 'Mobile', any: ['ledger.view_self', 'ledger.view_all', 'approvals.view'], mobileOnly: true },
-  { id: 'account-summary', label: 'Rekap Dana per Akun', group: 'Laporan', any: ['account_summary.view'] },
+  { id: 'account-summary', label: 'Rekap Dana per COA & Akun', group: 'Laporan', any: ['account_summary.view'] },
   { id: 'account-comparison', label: 'Perbandingan Dana per Akun', group: 'Laporan', any: ['account_comparison.view'] },
   { id: 'account-list', label: 'Daftar Akun', group: 'Laporan', any: ['accounts.view'] },
   { id: 'users', label: 'Pengguna', group: 'Super User', any: ['users.manage'] },
   { id: 'access', label: 'Hak Akses', group: 'Super User', any: ['permissions.manage'] },
+  { id: 'coa', label: 'Master COA', group: 'Super User', any: ['accounts.manage'] },
   { id: 'accounts', label: 'Akun Kas', group: 'Super User', any: ['accounts.manage'] },
   { id: 'settings', label: 'Pengaturan', group: 'Super User', any: ['settings.manage'] },
   { id: 'database', label: 'Pemeliharaan Data', group: 'Super User', any: ['database.manage'] },
@@ -559,7 +560,7 @@ async function openPage(pageId) {
   const renderers = { dashboard: renderDashboard, transaction: renderTransaction, ledger: renderLedger, mutations: renderMutations, activity: renderActivity,
     budget: renderBudget, 'account-list': renderAccountList, 'account-summary': renderAccountSummary, 'account-comparison': renderAccountComparison,
     transfers: renderTransfers, umo: renderUmo, corrections: renderCorrections,
-    approval: renderApproval, users: renderUsers, access: renderAccess, accounts: renderAccounts, settings: renderSettings,
+    approval: renderApproval, users: renderUsers, access: renderAccess, coa: renderCoa, accounts: renderAccounts, settings: renderSettings,
     database: renderDatabaseMaintenance, audit: renderAudit, profile: renderProfile };
   setLoading(true);
   try { await renderers[pageId](); }
@@ -931,7 +932,7 @@ function mutationQuery() {
 async function loadMutations() {
   const data = await api(`/api/mutations?${mutationQuery()}`);
   const rows = data.rows || [];
-  document.getElementById('mutation-result').innerHTML = `<div class="page-head"><div><h3>${data.count} mutasi</h3><p>Saldo akhir cakupan: <strong>${money(data.balance)}</strong></p></div></div>${rows.length ? `<div class="table-wrap"><table><thead><tr><th>Tanggal</th><th>Referensi</th><th>Pengguna</th><th>Sumber/Akun</th><th>Keterangan</th><th>Masuk</th><th>Keluar</th><th>Saldo</th></tr></thead><tbody>${rows.map(row => `<tr><td>${escapeHtml(row.entryDate)}</td><td>${escapeHtml(row.referenceNo)}</td><td>${escapeHtml(row.userName)}</td><td>${escapeHtml(sourceLabel(row.sourceType))}<br><span class="muted">${escapeHtml(row.accountName || row.counterpartName || '-')}</span></td><td>${escapeHtml(row.description)}</td><td class="amount amount-in">${row.direction === 'IN' ? money(row.amount) : '-'}</td><td class="amount amount-out">${row.direction === 'OUT' ? money(row.amount) : '-'}</td><td class="amount"><strong>${money(row.balanceAfter)}</strong></td></tr>`).join('')}</tbody></table></div>` : empty('Belum ada mutasi.')}`;
+  document.getElementById('mutation-result').innerHTML = `<div class="page-head"><div><h3>${data.count} mutasi</h3><p>Saldo akhir cakupan: <strong>${money(data.balance)}</strong></p></div></div>${rows.length ? `<div class="table-wrap"><table><thead><tr><th>Tanggal</th><th>Referensi</th><th>Pengguna</th><th>Sumber/Akun</th><th>Keterangan</th><th>Masuk</th><th>Keluar</th><th>Saldo</th></tr></thead><tbody>${rows.map(row => `<tr><td>${escapeHtml(row.entryDate)}</td><td>${escapeHtml(row.referenceNo)}</td><td>${escapeHtml(row.userName)}</td><td>${escapeHtml(sourceLabel(row.sourceType))}<br><span class="muted">${escapeHtml(row.accountName || row.counterpartName || '-')}${row.coaNumber ? `<br>COA ${escapeHtml(row.coaNumber)} — ${escapeHtml(row.coaName)}` : ''}</span></td><td>${escapeHtml(row.description)}</td><td class="amount amount-in">${row.direction === 'IN' ? money(row.amount) : '-'}</td><td class="amount amount-out">${row.direction === 'OUT' ? money(row.amount) : '-'}</td><td class="amount"><strong>${money(row.balanceAfter)}</strong></td></tr>`).join('')}</tbody></table></div>` : empty('Belum ada mutasi.')}`;
 }
 
 async function exportMutations(format) {
@@ -946,13 +947,14 @@ async function exportMutations(format) {
 async function renderAccountSummary() {
   const initial = await api('/api/account-summary');
   document.getElementById('page').innerHTML = `
-    <div class="page-head"><div><h2>Rekap Dana per Akun</h2><p>Total dana seluruh pengguna yang dikelompokkan berdasarkan akun transaksi.</p></div>
+    <div class="page-head"><div><h2>Rekap Dana per COA & Akun Kas</h2><p>Total dana dikelompokkan berdasarkan Master COA dan dirinci per akun kas.</p></div>
       <div class="actions">${has('account_summary.export') ? '<button class="btn btn-ghost" data-account-summary-export="xlsx">Export Excel</button><button class="btn btn-ghost" data-account-summary-export="pdf">Export PDF</button>' : ''}</div></div>
-    <div class="notice">Hanya transaksi berstatus <strong>APPROVED</strong> yang dihitung. Transaksi asal yang sudah dikoreksi tidak dihitung; realisasi UMO masuk ke akun biaya sesuai pertanggungjawabannya.</div>
+    <div class="notice">Hanya transaksi berstatus <strong>APPROVED</strong> yang dihitung. Satu COA dapat merangkum beberapa akun kas yang terhubung.</div>
     <div class="card"><form id="account-summary-filter" class="grid-4">
       <div class="field"><label>Dari tanggal</label><input id="account-summary-start" type="date"></div>
       <div class="field"><label>Sampai tanggal</label><input id="account-summary-end" type="date"></div>
-      <div class="field"><label>Akun</label><select id="account-summary-account"><option value="">Semua akun</option>${initial.rows.map(row => `<option value="${escapeHtml(row.accountId)}">${escapeHtml(row.accountCode)} — ${escapeHtml(row.accountName)}${row.active ? '' : ' (nonaktif)'}</option>`).join('')}</select></div>
+      <div class="field"><label>Master COA</label><select id="account-summary-coa"><option value="">Semua COA</option>${(initial.coas || []).map(coa => `<option value="${escapeHtml(coa.coaId)}">${escapeHtml(coa.accountNumber)} — ${escapeHtml(coa.accountName)}${coa.active ? '' : ' (nonaktif)'}</option>`).join('')}</select></div>
+      <div class="field"><label>Akun Kas</label><select id="account-summary-account"><option value="">Semua akun kas</option>${initial.rows.map(row => `<option value="${escapeHtml(row.accountId)}">${escapeHtml(row.accountCode)} — ${escapeHtml(row.accountName)}${row.active ? '' : ' (nonaktif)'}</option>`).join('')}</select></div>
       <div class="field" style="align-self:end"><button class="btn btn-primary" type="submit">Terapkan</button></div>
     </form></div>
     <div id="account-summary-result"></div>`;
@@ -965,6 +967,7 @@ function accountSummaryQuery() {
   const params = new URLSearchParams({
     startDate: value('account-summary-start'),
     endDate: value('account-summary-end'),
+    coaId: value('account-summary-coa'),
     accountId: value('account-summary-account')
   });
   [...params.keys()].forEach(key => { if (!params.get(key)) params.delete(key); });
@@ -980,6 +983,7 @@ async function loadAccountSummary() {
 
 function drawAccountSummary(data) {
   const rows = data.rows || [];
+  const coaRows = data.coaRows || [];
   const totals = data.totals || {};
   document.getElementById('account-summary-result').innerHTML = `
     <div class="grid-4 summary-metrics">
@@ -988,8 +992,11 @@ function drawAccountSummary(data) {
       <div class="card metric"><span>Penyesuaian</span><strong>${money(totals.totalAdjustment)}</strong></div>
       <div class="card metric ${Number(totals.netAmount) < 0 ? 'out' : 'in'}"><span>Neto periode</span><strong>${money(totals.netAmount)}</strong></div>
     </div>
-    <div class="card"><div class="page-head"><div><h3>${rows.length} akun ditampilkan</h3><p>${Number(totals.transactionCount || 0)} transaksi approved</p></div></div>
-      ${rows.length ? `<div class="table-wrap"><table><thead><tr><th>Kode</th><th>Nama akun</th><th>Cakupan</th><th>Status</th><th>Jumlah transaksi</th><th>Dana masuk</th><th>Dana keluar</th><th>Penyesuaian</th><th>Neto</th></tr></thead><tbody>${rows.map(row => `<tr><td><strong>${escapeHtml(row.accountCode)}</strong></td><td>${escapeHtml(row.accountName)}</td><td>${escapeHtml(typeLabel(row.transactionScope))}</td><td>${statusHtml(row.active ? 'ACTIVE' : 'INACTIVE')}</td><td class="amount">${row.transactionCount}</td><td class="amount amount-in">${money(row.totalIn)}</td><td class="amount amount-out">${money(row.totalOut)}</td><td class="amount">${money(row.totalAdjustment)}</td><td class="amount ${row.netAmount < 0 ? 'amount-out' : 'amount-in'}"><strong>${money(row.netAmount)}</strong></td></tr>`).join('')}</tbody></table></div>` : empty('Belum ada akun.')}
+    <div class="card"><div class="page-head"><div><h3>Rekap per COA</h3><p>${coaRows.length} akun COA ditampilkan</p></div></div>
+      ${coaRows.length ? `<div class="table-wrap"><table><thead><tr><th>Nomor COA</th><th>Nama Akun COA</th><th>Akun Kas Terhubung</th><th>Jumlah Transaksi</th><th>Dana Masuk</th><th>Dana Keluar</th><th>Penyesuaian</th><th>Neto</th></tr></thead><tbody>${coaRows.map(row => `<tr><td><strong>${escapeHtml(row.coaNumber)}</strong></td><td>${escapeHtml(row.coaName)}</td><td>${(row.accounts || []).map(account => `<span class="coa-link-item">${escapeHtml(account.accountCode)} — ${escapeHtml(account.accountName)}</span>`).join('') || '-'}</td><td class="amount">${row.transactionCount}</td><td class="amount amount-in">${money(row.totalIn)}</td><td class="amount amount-out">${money(row.totalOut)}</td><td class="amount">${money(row.totalAdjustment)}</td><td class="amount ${row.netAmount < 0 ? 'amount-out' : 'amount-in'}"><strong>${money(row.netAmount)}</strong></td></tr>`).join('')}</tbody></table></div>` : empty('Belum ada COA atau akun kas.')}
+    </div>
+    <div class="card"><div class="page-head"><div><h3>Rincian per Akun Kas</h3><p>${rows.length} akun kas dan ${Number(totals.transactionCount || 0)} transaksi approved</p></div></div>
+      ${rows.length ? `<div class="table-wrap"><table><thead><tr><th>Nomor COA</th><th>Kode Akun Kas</th><th>Nama Akun Kas</th><th>Cakupan</th><th>Status</th><th>Jumlah Transaksi</th><th>Dana Masuk</th><th>Dana Keluar</th><th>Penyesuaian</th><th>Neto</th></tr></thead><tbody>${rows.map(row => `<tr><td>${row.coaNumber ? `<strong>${escapeHtml(row.coaNumber)}</strong><br><span class="muted">${escapeHtml(row.coaName)}</span>` : '<span class="status status-pending">BELUM DIPETAKAN</span>'}</td><td><strong>${escapeHtml(row.accountCode)}</strong></td><td>${escapeHtml(row.accountName)}</td><td>${escapeHtml(typeLabel(row.transactionScope))}</td><td>${statusHtml(row.active ? 'ACTIVE' : 'INACTIVE')}</td><td class="amount">${row.transactionCount}</td><td class="amount amount-in">${money(row.totalIn)}</td><td class="amount amount-out">${money(row.totalOut)}</td><td class="amount">${money(row.totalAdjustment)}</td><td class="amount ${row.netAmount < 0 ? 'amount-out' : 'amount-in'}"><strong>${money(row.netAmount)}</strong></td></tr>`).join('')}</tbody></table></div>` : empty('Belum ada akun.')}
     </div>`;
 }
 
@@ -1035,7 +1042,7 @@ async function renderAccountList() {
 
 function readOnlyAccountTable(accounts) {
   if (!accounts.length) return empty('Belum ada akun aktif.');
-  return `<div class="table-wrap"><table><thead><tr><th>Kode</th><th>Nama akun</th><th>Jenis transaksi</th><th>Limit auto-approval</th><th>Bukti</th><th>Underlying document</th></tr></thead><tbody>${accounts.map(account => `<tr><td><strong>${escapeHtml(account.accountCode)}</strong></td><td>${escapeHtml(account.accountName)}</td><td>${escapeHtml(typeLabel(account.transactionScope))}</td><td class="amount">${money(account.approvalLimit)}</td><td>${account.receiptRequired ? 'Wajib' : 'Opsional'}</td><td>${account.underlyingRequired ? 'Wajib' : 'Opsional'}</td></tr>`).join('')}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>Kode Akun Kas</th><th>Nama Akun Kas</th><th>Nomor COA</th><th>Nama Akun COA</th><th>Jenis transaksi</th><th>Limit auto-approval</th><th>Bukti</th><th>Underlying document</th></tr></thead><tbody>${accounts.map(account => `<tr><td><strong>${escapeHtml(account.accountCode)}</strong></td><td>${escapeHtml(account.accountName)}</td><td>${escapeHtml(account.coaNumber || '-')}</td><td>${escapeHtml(account.coaName || 'Belum dipetakan')}</td><td>${escapeHtml(typeLabel(account.transactionScope))}</td><td class="amount">${money(account.approvalLimit)}</td><td>${account.receiptRequired ? 'Wajib' : 'Opsional'}</td><td>${account.underlyingRequired ? 'Wajib' : 'Opsional'}</td></tr>`).join('')}</tbody></table></div>`;
 }
 
 function approvalResultHtml(result) {
@@ -1312,7 +1319,7 @@ function approvalCard(row) {
 
 function approvalTable(rows) {
   if (!rows.length) return empty('Tidak ada data yang menunggu approval.');
-  return `<div class="table-wrap"><table><thead><tr><th>No./Jenis</th><th>Tanggal</th><th>Pengguna</th><th>Akun/Alur</th><th>Keterangan</th><th>Nominal</th><th>Aksi</th></tr></thead><tbody>${rows.map(row => `<tr><td><strong>${escapeHtml(row.referenceNo || row.transactionNo)}</strong><br><span class="muted">${escapeHtml(row.title || row.entityType)}</span></td><td>${escapeHtml(row.transactionDate)}</td><td>${escapeHtml(row.createdByName)}</td><td>${escapeHtml(row.accountName)}</td><td>${escapeHtml(row.description)}</td><td class="amount">${money(row.amount)}</td><td><div class="actions"><button class="btn btn-sm" data-approval-link="${escapeHtml(row.approvalId)}">Salin link</button>${row.receiptAvailable ? `<button class="btn btn-sm" data-approval-receipt="${escapeHtml(row.approvalId)}">Bukti</button>` : ''}${row.underlyingAvailable ? `<button class="btn btn-sm" data-approval-underlying="${escapeHtml(row.approvalId)}">Underlying</button>` : ''}${has('approvals.decide') ? `<button class="btn btn-success btn-sm" data-decision="APPROVED" data-approval-id="${escapeHtml(row.approvalId)}">Setujui</button><button class="btn btn-danger btn-sm" data-decision="REJECTED" data-approval-id="${escapeHtml(row.approvalId)}">Tolak</button>` : ''}</div></td></tr>`).join('')}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>No./Jenis</th><th>Tanggal</th><th>Pengguna</th><th>Akun/Alur</th><th>Keterangan</th><th>Nominal</th><th>Aksi</th></tr></thead><tbody>${rows.map(row => `<tr><td><strong>${escapeHtml(row.referenceNo || row.transactionNo)}</strong><br><span class="muted">${escapeHtml(row.title || row.entityType)}</span></td><td>${escapeHtml(row.transactionDate)}</td><td>${escapeHtml(row.createdByName)}</td><td>${escapeHtml(row.accountCode || '')} — ${escapeHtml(row.accountName)}${row.coaNumber ? `<br><span class="muted">COA ${escapeHtml(row.coaNumber)} — ${escapeHtml(row.coaName)}</span>` : ''}</td><td>${escapeHtml(row.description)}</td><td class="amount">${money(row.amount)}</td><td><div class="actions"><button class="btn btn-sm" data-approval-link="${escapeHtml(row.approvalId)}">Salin link</button>${row.receiptAvailable ? `<button class="btn btn-sm" data-approval-receipt="${escapeHtml(row.approvalId)}">Bukti</button>` : ''}${row.underlyingAvailable ? `<button class="btn btn-sm" data-approval-underlying="${escapeHtml(row.approvalId)}">Underlying</button>` : ''}${has('approvals.decide') ? `<button class="btn btn-success btn-sm" data-decision="APPROVED" data-approval-id="${escapeHtml(row.approvalId)}">Setujui</button><button class="btn btn-danger btn-sm" data-decision="REJECTED" data-approval-id="${escapeHtml(row.approvalId)}">Tolak</button>` : ''}</div></td></tr>`).join('')}</tbody></table></div>`;
 }
 
 function bindApprovalReceiptButtons() { document.querySelectorAll('[data-approval-receipt]').forEach(button => button.addEventListener('click', () => window.open(`/api/approvals/${encodeURIComponent(button.dataset.approvalReceipt)}/receipt`, '_blank', 'noopener'))); }
@@ -1419,29 +1426,117 @@ async function saveAccess(event, userId) {
   } catch (error) { toast(error.message, true); } finally { setLoading(false); }
 }
 
+async function renderCoa() {
+  const data = await api('/api/admin/coa');
+  document.getElementById('page').innerHTML = `
+    <div class="page-head"><div><h2>Master COA</h2><p>Kelola nomor akun akuntansi dan lihat akun kas yang terhubung.</p></div></div>
+    <div class="notice">Satu COA dapat digunakan oleh beberapa akun kas. Satu akun kas hanya dapat terhubung ke satu COA.</div>
+    <div class="section-grid"><div class="card"><h3>Tambah akun COA</h3><form id="coa-form">
+      <div class="field"><label for="coa-number">Nomor Akun COA</label><input id="coa-number" maxlength="40" required></div>
+      <div class="field"><label for="coa-name">Nama Akun COA</label><input id="coa-name" maxlength="120" required></div>
+      <button class="btn btn-primary" type="submit">Simpan COA</button>
+    </form></div>
+    <div class="card"><h3>Daftar Master COA</h3>${coaTable(data.coas || [])}</div></div>`;
+  document.getElementById('coa-form').addEventListener('submit', createCoa);
+  const coaById = new Map((data.coas || []).map(coa => [coa.coaId, coa]));
+  document.querySelectorAll('[data-coa-links]').forEach(button => button.addEventListener('click', () => openCoaLinks(coaById.get(button.dataset.coaLinks))));
+  document.querySelectorAll('[data-coa-edit]').forEach(button => button.addEventListener('click', () => editCoa(coaById.get(button.dataset.coaEdit))));
+  document.querySelectorAll('[data-coa-active]').forEach(button => button.addEventListener('click', () => updateCoa(button.dataset.coaActive, { active: button.dataset.nextActive === 'true' })));
+  document.querySelectorAll('[data-coa-delete]').forEach(button => button.addEventListener('click', () => deleteCoa(button.dataset.coaDelete, button.dataset.coaNumber)));
+}
+
+function coaTable(coas) {
+  if (!coas.length) return empty('Belum ada Master COA.');
+  return `<div class="table-wrap"><table><thead><tr><th>Nomor COA</th><th>Nama Akun COA</th><th>Akun Kas Terhubung</th><th>Status</th><th>Aksi</th></tr></thead><tbody>${coas.map(coa => {
+    const linked = (coa.linkedAccounts || []).map(account => `<span class="coa-link-item">${escapeHtml(account.accountCode)} — ${escapeHtml(account.accountName)}${account.active ? '' : ' (nonaktif)'}</span>`).join('');
+    return `<tr><td><strong>${escapeHtml(coa.accountNumber)}</strong></td><td>${escapeHtml(coa.accountName)}</td><td>${linked || '<span class="muted">Belum terhubung</span>'}<br><button class="btn btn-sm" type="button" data-coa-links="${escapeHtml(coa.coaId)}">Lihat ${coa.linkedCount} akun kas</button></td><td>${statusHtml(coa.active ? 'ACTIVE' : 'INACTIVE')}</td><td><div class="actions"><button class="btn btn-sm" data-coa-edit="${escapeHtml(coa.coaId)}">Edit</button><button class="btn btn-sm" data-coa-active="${escapeHtml(coa.coaId)}" data-next-active="${!coa.active}">${coa.active ? 'Nonaktifkan' : 'Aktifkan'}</button><button class="btn btn-danger btn-sm" data-coa-delete="${escapeHtml(coa.coaId)}" data-coa-number="${escapeHtml(coa.accountNumber)}" ${coa.canDelete ? '' : 'disabled title="COA masih terhubung dengan akun kas"'}>Hapus</button></div></td></tr>`;
+  }).join('')}</tbody></table></div>`;
+}
+
+function openCoaLinks(coa) {
+  if (!coa) return toast('Data COA tidak ditemukan.', true);
+  const rows = coa.linkedAccounts || [];
+  openModal(`<h2>${escapeHtml(coa.accountNumber)} — ${escapeHtml(coa.accountName)}</h2><p class="muted">${rows.length} akun kas terhubung.</p>${rows.length ? `<div class="table-wrap"><table><thead><tr><th>Kode Akun Kas</th><th>Nama Akun Kas</th><th>Status</th></tr></thead><tbody>${rows.map(account => `<tr><td><strong>${escapeHtml(account.accountCode)}</strong></td><td>${escapeHtml(account.accountName)}</td><td>${statusHtml(account.active ? 'ACTIVE' : 'INACTIVE')}</td></tr>`).join('')}</tbody></table></div>` : empty('Belum ada akun kas yang terhubung.')}`);
+}
+
+function editCoa(coa) {
+  if (!coa) return toast('Data COA tidak ditemukan.', true);
+  openModal(`<h2>Edit Master COA</h2><p class="muted">Perubahan nomor atau nama COA berlaku pada seluruh akun kas yang terhubung.</p><form id="coa-edit-form">
+    <div class="field"><label for="coa-edit-number">Nomor Akun COA</label><input id="coa-edit-number" maxlength="40" value="${escapeHtml(coa.accountNumber)}" required></div>
+    <div class="field"><label for="coa-edit-name">Nama Akun COA</label><input id="coa-edit-name" maxlength="120" value="${escapeHtml(coa.accountName)}" required></div>
+    <div class="actions"><button class="btn btn-primary" type="submit">Simpan perubahan</button><button id="coa-edit-cancel" class="btn btn-ghost" type="button">Batal</button></div>
+  </form>`);
+  document.getElementById('coa-edit-form').addEventListener('submit', event => saveCoaEdit(event, coa.coaId));
+  document.getElementById('coa-edit-cancel').addEventListener('click', closeModal);
+}
+
+async function createCoa(event) {
+  event.preventDefault(); setLoading(true);
+  try {
+    await api('/api/admin/coa', { method: 'POST', body: { accountNumber: value('coa-number'), accountName: value('coa-name') } });
+    toast('Master COA berhasil dibuat.'); await renderCoa();
+  } catch (error) { toast(error.message, true); } finally { setLoading(false); }
+}
+
+async function saveCoaEdit(event, coaId) {
+  event.preventDefault(); setLoading(true);
+  try {
+    await api(`/api/admin/coa/${encodeURIComponent(coaId)}`, { method: 'PATCH', body: { accountNumber: value('coa-edit-number'), accountName: value('coa-edit-name') } });
+    closeModal(); toast('Master COA berhasil diperbarui.'); await bootstrap(); await renderCoa();
+  } catch (error) { toast(error.message, true); } finally { setLoading(false); }
+}
+
+async function updateCoa(coaId, patch) {
+  setLoading(true);
+  try {
+    await api(`/api/admin/coa/${encodeURIComponent(coaId)}`, { method: 'PATCH', body: patch });
+    toast('Master COA diperbarui.'); await bootstrap(); await renderCoa();
+  } catch (error) { toast(error.message, true); } finally { setLoading(false); }
+}
+
+async function deleteCoa(coaId, accountNumber) {
+  if (!window.confirm(`Hapus Master COA "${accountNumber}" secara permanen?`)) return;
+  setLoading(true);
+  try {
+    await api(`/api/admin/coa/${encodeURIComponent(coaId)}`, { method: 'DELETE' });
+    toast('Master COA berhasil dihapus.'); await renderCoa();
+  } catch (error) { toast(error.message, true); } finally { setLoading(false); }
+}
+
+function accountCoaOptions(coas, selectedId = '', includeInactiveCurrent = false) {
+  return (coas || []).filter(coa => coa.active || (includeInactiveCurrent && coa.coaId === selectedId)).map(coa =>
+    `<option value="${escapeHtml(coa.coaId)}" ${coa.coaId === selectedId ? 'selected' : ''} ${!coa.active && coa.coaId !== selectedId ? 'disabled' : ''}>${escapeHtml(coa.accountNumber)} — ${escapeHtml(coa.accountName)}${coa.active ? '' : ' (nonaktif)'}</option>`
+  ).join('');
+}
+
 async function renderAccounts() {
   const data = await api('/api/admin/accounts');
+  const activeCoaOptions = accountCoaOptions(data.coas || []);
   document.getElementById('page').innerHTML = `
-    <div class="page-head"><div><h2>Akun Kas</h2><p>Atur kategori transaksi dan batas auto-approve.</p></div><div class="actions"><button id="account-export-xlsx" class="btn btn-ghost">Export Excel</button></div></div>
-    <div class="section-grid"><div class="card"><h3>Tambah akun</h3><form id="account-form"><div class="grid-2"><div class="field"><label>Kode</label><input id="account-code" required></div><div class="field"><label>Nama akun</label><input id="account-name" required></div></div><div class="field"><label>Cakupan</label><select id="account-scope"><option value="KELUAR">Kas Keluar</option><option value="MASUK">Kas Masuk</option><option value="BOTH">Keduanya</option></select></div><div class="field"><label>Limit auto-approve</label><input id="account-limit" class="money-input" type="text" inputmode="numeric" value="0"></div><div class="field check"><input id="account-receipt" type="checkbox" checked><label for="account-receipt">Bukti transaksi wajib</label></div><div class="field check"><input id="account-underlying" type="checkbox"><label for="account-underlying">Underlying document wajib</label></div><button class="btn btn-primary" type="submit">Simpan akun</button></form></div>
+    <div class="page-head"><div><h2>Akun Kas</h2><p>Atur akun transaksi, COA, dan batas auto-approve.</p></div><div class="actions"><button id="account-export-xlsx" class="btn btn-ghost">Export Excel</button></div></div>
+    ${activeCoaOptions ? '' : '<div class="notice warn">Belum ada COA aktif. Buat data pada menu Master COA sebelum menambahkan akun kas.</div>'}
+    <div class="section-grid"><div class="card"><h3>Tambah akun</h3><form id="account-form"><div class="grid-2"><div class="field"><label>Kode Akun Kas</label><input id="account-code" required></div><div class="field"><label>Nama Akun Kas</label><input id="account-name" required></div></div>
+    <div class="field"><label for="account-coa">Akun COA</label><select id="account-coa" required><option value="">Pilih Master COA...</option>${activeCoaOptions}</select></div>
+    <div class="field"><label>Cakupan</label><select id="account-scope"><option value="KELUAR">Kas Keluar</option><option value="MASUK">Kas Masuk</option><option value="BOTH">Keduanya</option></select></div><div class="field"><label>Limit auto-approve</label><input id="account-limit" class="money-input" type="text" inputmode="numeric" value="0"></div><div class="field check"><input id="account-receipt" type="checkbox" checked><label for="account-receipt">Bukti transaksi wajib</label></div><div class="field check"><input id="account-underlying" type="checkbox"><label for="account-underlying">Underlying document wajib</label></div><button class="btn btn-primary" type="submit" ${activeCoaOptions ? '' : 'disabled'}>Simpan akun</button></form></div>
     <div class="card"><h3>Daftar akun</h3>${accountTable(data.accounts)}</div></div>`;
   document.getElementById('account-form').addEventListener('submit', createAccount);
   document.getElementById('account-export-xlsx').addEventListener('click', exportAccounts);
   const accountById = new Map(data.accounts.map(account => [account.accountId, account]));
-  document.querySelectorAll('[data-account-edit]').forEach(button => button.addEventListener('click', () => editAccount(accountById.get(button.dataset.accountEdit))));
+  document.querySelectorAll('[data-account-edit]').forEach(button => button.addEventListener('click', () => editAccount(accountById.get(button.dataset.accountEdit), data.coas || [])));
   document.querySelectorAll('[data-account-active]').forEach(button => button.addEventListener('click', () => updateAccount(button.dataset.accountActive, { active: button.dataset.nextActive === 'true' })));
   document.querySelectorAll('[data-account-delete]').forEach(button => button.addEventListener('click', () => deleteAccount(button.dataset.accountDelete, button.dataset.accountName)));
 }
 
 function accountTable(accounts) {
   if (!accounts.length) return empty('Belum ada akun kas.');
-  return `<div class="table-wrap"><table><thead><tr><th>Kode</th><th>Nama</th><th>Cakupan</th><th>Limit</th><th>Bukti</th><th>Underlying</th><th>Status</th><th>Aksi</th></tr></thead><tbody>${accounts.map(account => `<tr><td><strong>${escapeHtml(account.accountCode)}</strong></td><td>${escapeHtml(account.accountName)}</td><td>${escapeHtml(typeLabel(account.transactionScope))}</td><td class="amount">${money(account.approvalLimit)}</td><td>${account.receiptRequired ? 'Wajib' : 'Opsional'}</td><td>${account.underlyingRequired ? 'Wajib' : 'Opsional'}</td><td>${statusHtml(account.active ? 'ACTIVE' : 'INACTIVE')}</td><td><div class="actions"><button class="btn btn-sm" data-account-edit="${escapeHtml(account.accountId)}">Edit</button><button class="btn btn-sm" data-account-active="${escapeHtml(account.accountId)}" data-next-active="${!account.active}">${account.active ? 'Nonaktifkan' : 'Aktifkan'}</button><button class="btn btn-danger btn-sm" data-account-delete="${escapeHtml(account.accountId)}" data-account-name="${escapeHtml(account.accountName)}" ${account.canDelete ? '' : 'disabled title="Akun sudah digunakan dan hanya dapat dinonaktifkan"'}>Hapus</button></div></td></tr>`).join('')}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>Kode Akun Kas</th><th>Nama Akun Kas</th><th>COA</th><th>Cakupan</th><th>Limit</th><th>Bukti</th><th>Underlying</th><th>Status</th><th>Aksi</th></tr></thead><tbody>${accounts.map(account => `<tr><td><strong>${escapeHtml(account.accountCode)}</strong></td><td>${escapeHtml(account.accountName)}</td><td>${account.coaId ? `<strong>${escapeHtml(account.coaNumber)}</strong><br><span class="muted">${escapeHtml(account.coaName)}</span>` : '<span class="status status-pending">BELUM DIPETAKAN</span>'}</td><td>${escapeHtml(typeLabel(account.transactionScope))}</td><td class="amount">${money(account.approvalLimit)}</td><td>${account.receiptRequired ? 'Wajib' : 'Opsional'}</td><td>${account.underlyingRequired ? 'Wajib' : 'Opsional'}</td><td>${statusHtml(account.active ? 'ACTIVE' : 'INACTIVE')}</td><td><div class="actions"><button class="btn btn-sm" data-account-edit="${escapeHtml(account.accountId)}">Edit</button><button class="btn btn-sm" data-account-active="${escapeHtml(account.accountId)}" data-next-active="${!account.active}">${account.active ? 'Nonaktifkan' : 'Aktifkan'}</button><button class="btn btn-danger btn-sm" data-account-delete="${escapeHtml(account.accountId)}" data-account-name="${escapeHtml(account.accountName)}" ${account.canDelete ? '' : 'disabled title="Akun sudah digunakan dan hanya dapat dinonaktifkan"'}>Hapus</button></div></td></tr>`).join('')}</tbody></table></div>`;
 }
 
-function editAccount(account) {
+function editAccount(account, coas) {
   if (!account) return toast('Data akun tidak ditemukan.', true);
-  openModal(`<h2>Edit Akun Kas</h2><p class="muted">Perubahan tidak menghapus atau memindahkan riwayat transaksi akun.</p>
-    <form id="account-edit-form"><div class="grid-2"><div class="field"><label for="account-edit-code">Kode</label><input id="account-edit-code" value="${escapeHtml(account.accountCode)}" required></div><div class="field"><label for="account-edit-name">Nama akun</label><input id="account-edit-name" value="${escapeHtml(account.accountName)}" required></div></div>
+  openModal(`<h2>Edit Akun Kas</h2><p class="muted">Satu akun kas hanya dapat memilih satu COA. Mengganti pilihan akan memindahkan keterhubungan, bukan menggandakannya.</p>
+    <form id="account-edit-form"><div class="grid-2"><div class="field"><label for="account-edit-code">Kode Akun Kas</label><input id="account-edit-code" value="${escapeHtml(account.accountCode)}" required></div><div class="field"><label for="account-edit-name">Nama Akun Kas</label><input id="account-edit-name" value="${escapeHtml(account.accountName)}" required></div></div>
+    <div class="field"><label for="account-edit-coa">Akun COA</label><select id="account-edit-coa" required><option value="">Pilih Master COA...</option>${accountCoaOptions(coas, account.coaId, true)}</select></div>
     <div class="field"><label for="account-edit-scope">Cakupan</label><select id="account-edit-scope"><option value="KELUAR" ${account.transactionScope === 'KELUAR' ? 'selected' : ''}>Kas Keluar</option><option value="MASUK" ${account.transactionScope === 'MASUK' ? 'selected' : ''}>Kas Masuk</option><option value="BOTH" ${account.transactionScope === 'BOTH' ? 'selected' : ''}>Kas Masuk & Keluar</option></select></div>
     <div class="field"><label for="account-edit-limit">Limit auto-approve</label><input id="account-edit-limit" class="money-input" type="text" inputmode="numeric" value="${escapeHtml(formatMoneyInput(account.approvalLimit))}"></div>
     <div class="field check"><input id="account-edit-receipt" type="checkbox" ${account.receiptRequired ? 'checked' : ''}><label for="account-edit-receipt">Bukti transaksi wajib</label></div>
@@ -1455,7 +1550,7 @@ async function saveAccountEdit(event, accountId) {
   event.preventDefault(); setLoading(true);
   try {
     await api(`/api/admin/accounts/${encodeURIComponent(accountId)}`, { method: 'PATCH', body: {
-      accountCode: value('account-edit-code'), accountName: value('account-edit-name'),
+      accountCode: value('account-edit-code'), accountName: value('account-edit-name'), coaId: value('account-edit-coa'),
       transactionScope: value('account-edit-scope'), approvalLimit: parseMoney(value('account-edit-limit')),
       receiptRequired: document.getElementById('account-edit-receipt').checked,
       underlyingRequired: document.getElementById('account-edit-underlying').checked
@@ -1477,7 +1572,12 @@ async function exportAccounts() {
 async function createAccount(event) {
   event.preventDefault(); setLoading(true);
   try {
-    await api('/api/admin/accounts', { method: 'POST', body: { accountCode: value('account-code'), accountName: value('account-name'), transactionScope: value('account-scope'), approvalLimit: parseMoney(value('account-limit')), receiptRequired: document.getElementById('account-receipt').checked, underlyingRequired: document.getElementById('account-underlying').checked } });
+    await api('/api/admin/accounts', { method: 'POST', body: {
+      accountCode: value('account-code'), accountName: value('account-name'), coaId: value('account-coa'),
+      transactionScope: value('account-scope'), approvalLimit: parseMoney(value('account-limit')),
+      receiptRequired: document.getElementById('account-receipt').checked,
+      underlyingRequired: document.getElementById('account-underlying').checked
+    } });
     toast('Akun kas berhasil dibuat.'); await bootstrap(); await renderAccounts();
   } catch (error) { toast(error.message, true); } finally { setLoading(false); }
 }

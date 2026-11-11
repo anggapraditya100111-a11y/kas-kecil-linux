@@ -105,6 +105,8 @@ tr:last-child td { border-bottom: 0; }
 .notice.warn { background: #fff7ed; color: #9a3412; }
 .notice.success { background: #ecfdf5; color: #166534; }
 .muted { color: var(--muted); }
+.coa-link-item { display: block; margin: 2px 0; color: var(--text); font-size: 12px; }
+.coa-link-item + .coa-link-item { border-top: 1px dashed var(--line); padding-top: 3px; }
 .empty { padding: 28px; text-align: center; color: var(--muted); }
 .section-grid { display: grid; grid-template-columns: 360px minmax(0,1fr); gap: 16px; align-items: start; }
 .check { display: flex; gap: 8px; align-items: center; }

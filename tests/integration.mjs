@@ -104,11 +104,11 @@ async function main() {
   await waitForHealth();
 
   const health = await request('/api/health');
-  assert.equal(health.version, '1.7.3');
+  assert.equal(health.version, '1.7.4');
   const shellResponse = await fetch(`${baseUrl}/`);
   assert.equal(shellResponse.headers.get('cache-control'), 'no-store');
   await shellResponse.text();
-  for (const asset of ['/app.js?v=1.7.3', '/styles.css?v=1.7.3']) {
+  for (const asset of ['/app.js?v=1.7.4', '/styles.css?v=1.7.4']) {
     const assetResponse = await fetch(`${baseUrl}${asset}`);
     assert.equal(assetResponse.status, 200);
     assert.equal(assetResponse.headers.get('cache-control'), 'no-cache, must-revalidate');
@@ -134,29 +134,68 @@ async function main() {
   assert.match(publicConfig.logoUrl, /^\/api\/branding\/logo\?v=brand-/);
   await assertDownload(publicConfig.logoUrl, null, /image\/png/, 60);
 
+  const operatingCoa = await request('/api/admin/coa', {
+    cookie: admin, method: 'POST', expected: 201,
+    body: { accountNumber: '6102', accountName: 'Biaya Operasional' }
+  });
+  const cashCoa = await request('/api/admin/coa', {
+    cookie: admin, method: 'POST', expected: 201,
+    body: { accountNumber: '1101', accountName: 'Kas Kecil' }
+  });
+  const alternateCoa = await request('/api/admin/coa', {
+    cookie: admin, method: 'POST', expected: 201,
+    body: { accountNumber: '6199', accountName: 'Biaya Lain' }
+  });
+  await request('/api/admin/coa', {
+    cookie: admin, method: 'POST', body: { accountNumber: '6102', accountName: 'Duplikat' }, expected: 400
+  });
+
   const outgoing = await request('/api/admin/accounts', {
     cookie: admin, method: 'POST', expected: 201,
-    body: { accountCode: 'OPS', accountName: 'Operasional', transactionScope: 'KELUAR', approvalLimit: 500, receiptRequired: true, underlyingRequired: true }
+    body: { accountCode: 'OPS', accountName: 'Operasional', coaId: operatingCoa.coaId, transactionScope: 'KELUAR', approvalLimit: 500, receiptRequired: true, underlyingRequired: true }
   });
   const incoming = await request('/api/admin/accounts', {
     cookie: admin, method: 'POST', expected: 201,
-    body: { accountCode: 'TOPUP', accountName: 'Pengisian Kas', transactionScope: 'MASUK', approvalLimit: 0, receiptRequired: false }
+    body: { accountCode: 'TOPUP', accountName: 'Pengisian Kas', coaId: cashCoa.coaId, transactionScope: 'MASUK', approvalLimit: 0, receiptRequired: false }
   });
   const disposable = await request('/api/admin/accounts', {
     cookie: admin, method: 'POST', expected: 201,
-    body: { accountCode: 'TEMP', accountName: 'Akun Salah Input', transactionScope: 'KELUAR', approvalLimit: 0, receiptRequired: false }
+    body: { accountCode: 'TEMP', accountName: 'Akun Salah Input', coaId: operatingCoa.coaId, transactionScope: 'KELUAR', approvalLimit: 0, receiptRequired: false }
   });
+  let adminCoas = await request('/api/admin/coa', { cookie: admin });
+  assert.deepEqual(
+    adminCoas.coas.find(coa => coa.coaId === operatingCoa.coaId).linkedAccounts.map(account => account.accountId).sort(),
+    [outgoing.accountId, disposable.accountId].sort(),
+    'Satu COA harus dapat dipakai oleh beberapa akun kas'
+  );
+  await request(`/api/admin/coa/${operatingCoa.coaId}`, {
+    cookie: admin, method: 'PATCH', body: { active: false }, expected: 409
+  });
+  await request(`/api/admin/coa/${operatingCoa.coaId}`, { cookie: admin, method: 'DELETE', expected: 409 });
+
   let adminAccounts = await request('/api/admin/accounts', { cookie: admin });
   assert.equal(adminAccounts.accounts.find(account => account.accountId === disposable.accountId).canDelete, true);
+  assert.equal(adminAccounts.accounts.find(account => account.accountId === outgoing.accountId).coaNumber, '6102');
   await request(`/api/admin/accounts/${outgoing.accountId}`, {
     cookie: admin, method: 'PATCH', body: {
-      accountCode: 'OPS-EDIT', accountName: 'Operasional Lapangan', transactionScope: 'KELUAR',
+      accountCode: 'OPS-EDIT', accountName: 'Operasional Lapangan', coaId: alternateCoa.coaId, transactionScope: 'KELUAR',
       approvalLimit: 500, receiptRequired: true, underlyingRequired: true
     }
+  });
+  adminCoas = await request('/api/admin/coa', { cookie: admin });
+  assert.equal(adminCoas.coas.find(coa => coa.coaId === operatingCoa.coaId).linkedAccounts.some(account => account.accountId === outgoing.accountId), false);
+  assert.deepEqual(
+    adminCoas.coas.find(coa => coa.coaId === alternateCoa.coaId).linkedAccounts.map(account => account.accountId),
+    [outgoing.accountId],
+    'Pemindahan akun kas harus mengganti COA, bukan menambahkan relasi kedua'
+  );
+  await request(`/api/admin/accounts/${outgoing.accountId}`, {
+    cookie: admin, method: 'PATCH', body: { coaId: operatingCoa.coaId }
   });
   adminAccounts = await request('/api/admin/accounts', { cookie: admin });
   assert.equal(adminAccounts.accounts.find(account => account.accountId === outgoing.accountId).accountCode, 'OPS-EDIT');
   assert.equal(adminAccounts.accounts.find(account => account.accountId === outgoing.accountId).accountName, 'Operasional Lapangan');
+  assert.equal(adminAccounts.accounts.find(account => account.accountId === outgoing.accountId).coaId, operatingCoa.coaId);
   await request(`/api/admin/accounts/${incoming.accountId}`, {
     cookie: admin, method: 'PATCH', body: { accountCode: 'OPS-EDIT' }, expected: 400
   });
@@ -166,6 +205,10 @@ async function main() {
   await request(`/api/admin/accounts/${disposable.accountId}`, { cookie: admin, method: 'DELETE' });
   adminAccounts = await request('/api/admin/accounts', { cookie: admin });
   assert.equal(adminAccounts.accounts.some(account => account.accountId === disposable.accountId), false);
+  adminCoas = await request('/api/admin/coa', { cookie: admin });
+  assert.equal(adminCoas.coas.find(coa => coa.coaId === operatingCoa.coaId).linkedCount, 1);
+  await request(`/api/admin/coa/${alternateCoa.coaId}`, { cookie: admin, method: 'DELETE' });
+
 
   const staffAResult = await request('/api/admin/users', {
     cookie: admin, method: 'POST', expected: 201,
@@ -204,6 +247,7 @@ async function main() {
   const accounts = await request('/api/accounts', { cookie: staffA });
   assert.equal(accounts.accounts.length, 2);
   assert.equal(accounts.accounts.find(account => account.accountId === outgoing.accountId).underlyingRequired, true);
+  assert.equal(accounts.accounts.find(account => account.accountId === outgoing.accountId).coaNumber, '6102');
 
   const initialBudget = await request('/api/budgets/current', { cookie: admin });
   assert.equal(initialBudget.periodStatus, 'OPEN');
@@ -415,6 +459,9 @@ async function main() {
   const accountSummary = await request(`/api/account-summary?startDate=${today}&endDate=${today}`, { cookie: admin });
   const outgoingSummary = accountSummary.rows.find(row => row.accountId === outgoing.accountId);
   const incomingSummary = accountSummary.rows.find(row => row.accountId === incoming.accountId);
+  assert.equal(outgoingSummary.coaNumber, '6102');
+  assert.equal(accountSummary.coaRows.find(row => row.coaId === operatingCoa.coaId).accountCount, 1);
+  assert.equal(accountSummary.coaRows.find(row => row.coaId === cashCoa.coaId).accountCount, 1);
   assert.equal(outgoingSummary.transactionCount, 2, 'Transaksi asal yang dikoreksi harus dikeluarkan dari rekap akun');
   assert.equal(outgoingSummary.totalOut, 1150, 'Realisasi UMO dan transaksi pengganti harus masuk rekap akun');
   assert.equal(incomingSummary.totalIn, 10000);
@@ -470,6 +517,7 @@ async function main() {
   }
   assert.equal(integrationDb.prepare('SELECT COUNT(*) AS total FROM users').get().total, 4, 'Pengguna harus dipertahankan');
   assert.equal(integrationDb.prepare('SELECT COUNT(*) AS total FROM accounts').get().total, 2, 'Akun harus dipertahankan');
+  assert.equal(integrationDb.prepare('SELECT COUNT(*) AS total FROM chart_of_accounts').get().total, 2, 'Master COA harus dipertahankan');
   assert.equal(integrationDb.prepare("SELECT COUNT(*) AS total FROM accounting_periods WHERE status='OPEN'").get().total, 1, 'Periode terbuka harus dibuat kembali');
   assert.equal(integrationDb.prepare('SELECT COUNT(*) AS total FROM cash_budgets').get().total, 0, 'Pagu lama harus dibersihkan');
   assert.equal((await request('/api/account-summary', { cookie: admin })).totals.transactionCount, 0);
@@ -480,10 +528,10 @@ async function main() {
   assert(auditRows.rows.some(row => row.action === 'CLEAR_DATABASE'));
 
   console.log(JSON.stringify({
-    checks: 'passed', version: '1.7.3', users: 4, publicPinApproval: true, persistentApprovalLink: true,
+    checks: 'passed', version: '1.7.4', users: 4, publicPinApproval: true, persistentApprovalLink: true,
     branding: true, responsiveTheme: true, mutationBalance: true, transferDoubleEntry: true,
     umoNoDoubleCharge: true, umoReceiptPdf: true, correctionReversal: true, accountList: true,
-    accountSummary: true, accountSummaryExport: true, accountComparison: true, underlyingDocument: true,
+    masterCoa: true, singleCoaPerCashAccount: true, accountSummary: true, accountSummaryExport: true, accountComparison: true, underlyingDocument: true,
     monthlyBudget: true, monthlyPeriodLock: true, accountDeletionGuard: true, accountEdit: true, accountExcelExport: true,
     umoCorrectionAndDeletion: true,
     fullEncryptedBackup: true, protectedDatabaseReset: true, historicalBackup: true

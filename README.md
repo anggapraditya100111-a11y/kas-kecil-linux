@@ -2,6 +2,14 @@
 
 Aplikasi kas kecil berbasis web yang dapat dijalankan mandiri pada server Linux menggunakan Docker. Database SQLite, bukti transaksi, dan backup tersimpan di server Anda sendiri.
 
+## Perbaikan versi 1.7.4
+
+- Menu **Master COA** menambahkan nomor akun dan nama akun akuntansi yang unik.
+- Satu COA dapat terhubung ke beberapa akun kas, sedangkan satu akun kas hanya dapat memilih satu COA.
+- Master COA menampilkan daftar akun kas yang terhubung, jumlah akun aktif, dan rincian pemakaiannya.
+- Akun kas baru wajib memilih COA; akun lama tetap dapat digunakan dan ditandai **Belum dipetakan** sampai diperbarui.
+- Rekap dana, mutasi, buku kas, serta export Excel/PDF menyertakan nomor dan nama COA.
+
 ## Perbaikan versi 1.7.3
 
 - Form keuangan dikunci saat penyimpanan dan menampilkan status proses yang jelas.

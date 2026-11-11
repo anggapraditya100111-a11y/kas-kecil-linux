@@ -59,10 +59,21 @@ function initDatabase() {
       FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS chart_of_accounts (
+      id TEXT PRIMARY KEY,
+      account_number TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      account_name TEXT NOT NULL,
+      active INTEGER NOT NULL DEFAULT 1,
+      updated_by TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS accounts (
       id TEXT PRIMARY KEY,
       code TEXT NOT NULL UNIQUE COLLATE NOCASE,
       name TEXT NOT NULL,
+      coa_id TEXT,
       transaction_scope TEXT NOT NULL CHECK(transaction_scope IN ('MASUK','KELUAR','BOTH')),
       approval_limit INTEGER NOT NULL DEFAULT 0,
       receipt_required INTEGER NOT NULL DEFAULT 1,
@@ -70,8 +81,10 @@ function initDatabase() {
       active INTEGER NOT NULL DEFAULT 1,
       updated_by TEXT,
       created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(coa_id) REFERENCES chart_of_accounts(id)
     );
+
 
     CREATE TABLE IF NOT EXISTS transactions (
       id TEXT PRIMARY KEY,
@@ -370,6 +383,8 @@ function initDatabase() {
   ensureColumn('transactions', 'source_id', 'TEXT');
   ensureColumn('approval_requests', 'token_ciphertext', 'TEXT');
   ensureColumn('accounts', 'underlying_required', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('accounts', 'coa_id', 'TEXT REFERENCES chart_of_accounts(id)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_accounts_coa_id ON accounts(coa_id);');
   ensureColumn('transactions', 'underlying_path', 'TEXT');
   ensureColumn('transactions', 'underlying_original_name', 'TEXT');
   ensureColumn('transactions', 'underlying_mime', 'TEXT');

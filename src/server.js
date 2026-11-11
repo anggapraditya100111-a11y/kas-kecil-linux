@@ -53,7 +53,7 @@ const {
 } = require('./security');
 
 const PORT = Number(process.env.PORT || 8090);
-const APP_VERSION = '1.7.3';
+const APP_VERSION = '1.7.4';
 const APPROVAL_NO_EXPIRY = '9999-12-31T23:59:59.999Z';
 const SERVICE_NAME = process.env.SERVICE_NAME || 'kas-kecil';
 const DEFAULT_APP_NAME = process.env.DEFAULT_APP_NAME || 'Aplikasi Kas Kecil';
@@ -324,11 +324,40 @@ function accountPublic(row) {
     accountId: row.id,
     accountCode: row.code,
     accountName: row.name,
+    coaId: row.coa_id || '',
+    coaNumber: row.coa_number || '',
+    coaName: row.coa_name || '',
     transactionScope: row.transaction_scope,
     approvalLimit: Number(row.approval_limit),
     receiptRequired: Boolean(row.receipt_required),
     underlyingRequired: Boolean(row.underlying_required),
     active: Boolean(row.active)
+  };
+}
+
+function coaUsage(coaId) {
+  const linkedAccounts = db.prepare(`SELECT id,code,name,active FROM accounts WHERE coa_id=? ORDER BY code`).all(coaId).map(row => ({
+    accountId: row.id,
+    accountCode: row.code,
+    accountName: row.name,
+    active: Boolean(row.active)
+  }));
+  return {
+    linkedAccounts,
+    linkedCount: linkedAccounts.length,
+    activeLinkedCount: linkedAccounts.filter(account => account.active).length
+  };
+}
+
+function coaAdminPublic(row) {
+  const usage = coaUsage(row.id);
+  return {
+    coaId: row.id,
+    accountNumber: row.account_number,
+    accountName: row.account_name,
+    active: Boolean(row.active),
+    ...usage,
+    canDelete: usage.linkedCount === 0
   };
 }
 
@@ -362,7 +391,11 @@ function transactionPublic(row) {
     transactionDate: row.transaction_date,
     type: row.type,
     accountId: row.account_id,
+    accountCode: row.account_code || '',
     accountName: row.account_name,
+    coaId: row.coa_id || '',
+    coaNumber: row.coa_number || '',
+    coaName: row.coa_name || '',
     amount: Number(row.amount),
     description: row.description,
     counterparty: row.counterparty || '',
@@ -596,15 +629,18 @@ function queryLedger(req, query = {}, limit = 500, exportMode = false) {
   if (query.type) { where.push('t.type = ?'); params.push(String(query.type).toUpperCase()); }
   if (query.accountId) { where.push('t.account_id = ?'); params.push(String(query.accountId)); }
   if (query.search) {
-    where.push(`(LOWER(t.transaction_no || ' ' || t.description || ' ' || COALESCE(t.counterparty,'') || ' ' || a.name) LIKE ?)`);
+    where.push(`(LOWER(t.transaction_no || ' ' || t.description || ' ' || COALESCE(t.counterparty,'') || ' ' || a.code || ' ' || a.name || ' ' || COALESCE(c.account_number,'') || ' ' || COALESCE(c.account_name,'')) LIKE ?)`);
     params.push(`%${String(query.search).trim().toLowerCase()}%`);
   }
   params.push(limit);
   const sql = `
-    SELECT t.*, a.name AS account_name, cu.name AS created_by_name, au.name AS approved_by_name,
+    SELECT t.*, a.code AS account_code,a.name AS account_name,a.coa_id,
+      c.account_number AS coa_number,c.account_name AS coa_name,
+      cu.name AS created_by_name, au.name AS approved_by_name,
       (SELECT ar.id FROM approval_requests ar WHERE ar.entity_type='TRANSACTION' AND ar.entity_id=t.id AND ar.decision='PENDING' LIMIT 1) AS approval_id
     FROM transactions t
     JOIN accounts a ON a.id = t.account_id
+    LEFT JOIN chart_of_accounts c ON c.id=a.coa_id
     JOIN users cu ON cu.id = t.created_by
     LEFT JOIN users au ON au.id = t.approved_by
     ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
@@ -641,8 +677,10 @@ function dashboardData(req, requestedUserId, requestedStartDate = '', requestedE
   const opening = scopeUserId ? 0 : Number(getSetting('OPENING_BALANCE', 0));
 
   const recent = db.prepare(`
-    SELECT t.*, a.name AS account_name, cu.name AS created_by_name, au.name AS approved_by_name
-    FROM transactions t JOIN accounts a ON a.id=t.account_id JOIN users cu ON cu.id=t.created_by LEFT JOIN users au ON au.id=t.approved_by
+    SELECT t.*,a.code AS account_code,a.name AS account_name,a.coa_id,c.account_number AS coa_number,c.account_name AS coa_name,
+      cu.name AS created_by_name,au.name AS approved_by_name
+    FROM transactions t JOIN accounts a ON a.id=t.account_id LEFT JOIN chart_of_accounts c ON c.id=a.coa_id
+    JOIN users cu ON cu.id=t.created_by LEFT JOIN users au ON au.id=t.approved_by
     WHERE 1=1 ${filter}
     ORDER BY t.created_at DESC LIMIT 10
   `).all(...params).map(transactionPublic);
@@ -791,7 +829,8 @@ app.post('/api/auth/change-password', authMiddleware, (req, res, next) => {
 });
 
 app.get('/api/bootstrap', authMiddleware, (req, res) => {
-  const accounts = db.prepare('SELECT * FROM accounts WHERE active=1 ORDER BY code').all().map(accountPublic);
+  const accounts = db.prepare(`SELECT a.*,c.account_number AS coa_number,c.account_name AS coa_name
+    FROM accounts a LEFT JOIN chart_of_accounts c ON c.id=a.coa_id WHERE a.active=1 ORDER BY a.code`).all().map(accountPublic);
   const openPeriod = getOpenPeriod();
   const approvalCount = hasPermission(req, 'approvals.view')
     ? db.prepare("SELECT COUNT(*) AS total FROM approval_requests WHERE decision='PENDING'").get().total
@@ -941,9 +980,10 @@ function approvalEntityDetail(approval) {
     note: approval.note || ''
   };
   if (approval.entity_type === 'TRANSACTION') {
-    const row = db.prepare(`SELECT t.*,a.code AS account_code,a.name AS account_name,cu.name AS created_by_name,au.name AS approved_by_name
-      FROM transactions t JOIN accounts a ON a.id=t.account_id JOIN users cu ON cu.id=t.created_by
-      LEFT JOIN users au ON au.id=t.approved_by WHERE t.id=?`).get(approval.entity_id);
+    const row = db.prepare(`SELECT t.*,a.code AS account_code,a.name AS account_name,a.coa_id,c.account_number AS coa_number,c.account_name AS coa_name,
+      cu.name AS created_by_name,au.name AS approved_by_name
+      FROM transactions t JOIN accounts a ON a.id=t.account_id LEFT JOIN chart_of_accounts c ON c.id=a.coa_id
+      JOIN users cu ON cu.id=t.created_by LEFT JOIN users au ON au.id=t.approved_by WHERE t.id=?`).get(approval.entity_id);
     if (!row) return null;
     return { ...transactionPublic(row), ...base, title: 'Transaksi Kas', referenceNo: row.transaction_no, accountCode: row.account_code };
   }
@@ -1211,8 +1251,10 @@ function queryMutations(req, query = {}) {
   const where = [];
   if (scope) { where.push('le.user_id=?'); params.push(scope); }
   if (query.endDate) { where.push('le.entry_date<=?'); params.push(String(query.endDate)); }
-  const rows = db.prepare(`SELECT le.*,u.name AS user_name,a.code AS account_code,a.name AS account_name,cu.name AS counterpart_name
+  const rows = db.prepare(`SELECT le.*,u.name AS user_name,a.code AS account_code,a.name AS account_name,a.coa_id,
+      c.account_number AS coa_number,c.account_name AS coa_name,cu.name AS counterpart_name
     FROM ledger_entries le JOIN users u ON u.id=le.user_id LEFT JOIN accounts a ON a.id=le.account_id
+    LEFT JOIN chart_of_accounts c ON c.id=a.coa_id
     LEFT JOIN users cu ON cu.id=le.counterpart_user_id ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
     ORDER BY le.user_id,le.entry_date,le.created_at,le.id`).all(...params);
   const balances = {};
@@ -1226,12 +1268,13 @@ function queryMutations(req, query = {}) {
     const item = { entryId: row.id, userId: row.user_id, userName: row.user_name, entryDate: row.entry_date,
       direction: row.direction, amount: Number(row.amount), sourceType: row.source_type, sourceId: row.source_id,
       referenceNo: row.reference_no, description: row.description, accountId: row.account_id || '',
-      accountCode: row.account_code || '', accountName: row.account_name || '', counterpartName: row.counterpart_name || '',
+      accountCode: row.account_code || '', accountName: row.account_name || '', coaId: row.coa_id || '',
+      coaNumber: row.coa_number || '', coaName: row.coa_name || '', counterpartName: row.counterpart_name || '',
       createdAt: row.created_at, balanceAfter: balances[row.user_id] };
     if (start && row.entry_date < start) continue;
     if (sourceType && row.source_type !== sourceType) continue;
     if (accountId && row.account_id !== accountId) continue;
-    if (search && !`${row.reference_no} ${row.description} ${row.user_name} ${row.account_name || ''} ${row.counterpart_name || ''}`.toLowerCase().includes(search)) continue;
+    if (search && !`${row.reference_no} ${row.description} ${row.user_name} ${row.account_name || ''} ${row.coa_number || ''} ${row.coa_name || ''} ${row.counterpart_name || ''}`.toLowerCase().includes(search)) continue;
     visible.push(item);
   }
   visible.sort((a, b) => `${b.entryDate}|${b.createdAt}|${b.entryId}`.localeCompare(`${a.entryDate}|${a.createdAt}|${a.entryId}`));
@@ -1259,27 +1302,35 @@ function queryAccountSummary(query = {}) {
   const endDate = validatedDate(query.endDate, 'Tanggal akhir');
   if (startDate && endDate && startDate > endDate) throw new AppError('Tanggal awal tidak boleh melebihi tanggal akhir.');
   const accountId = String(query.accountId || '').trim();
+  const coaId = String(query.coaId || '').trim();
   const joinConditions = ["t.account_id=a.id", "t.status='APPROVED'"];
   const params = [];
   if (startDate) { joinConditions.push('t.transaction_date>=?'); params.push(startDate); }
   if (endDate) { joinConditions.push('t.transaction_date<=?'); params.push(endDate); }
   const where = [];
   if (accountId) { where.push('a.id=?'); params.push(accountId); }
+  if (coaId) { where.push('a.coa_id=?'); params.push(coaId); }
   const rows = db.prepare(`
-    SELECT a.id AS account_id,a.code AS account_code,a.name AS account_name,a.transaction_scope,a.active,
+    SELECT a.id AS account_id,a.code AS account_code,a.name AS account_name,a.coa_id,a.transaction_scope,a.active,
+      c.account_number AS coa_number,c.account_name AS coa_name,c.active AS coa_active,
       COUNT(t.id) AS transaction_count,
       COALESCE(SUM(CASE WHEN t.type='MASUK' THEN t.amount ELSE 0 END),0) AS total_in,
       COALESCE(SUM(CASE WHEN t.type='KELUAR' THEN t.amount ELSE 0 END),0) AS total_out,
       COALESCE(SUM(CASE WHEN t.type='PENYESUAIAN' THEN t.amount ELSE 0 END),0) AS total_adjustment
     FROM accounts a
+    LEFT JOIN chart_of_accounts c ON c.id=a.coa_id
     LEFT JOIN transactions t ON ${joinConditions.join(' AND ')}
     ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-    GROUP BY a.id,a.code,a.name,a.transaction_scope,a.active
-    ORDER BY a.code
+    GROUP BY a.id,a.code,a.name,a.coa_id,a.transaction_scope,a.active,c.account_number,c.account_name,c.active
+    ORDER BY COALESCE(c.account_number,'~'),a.code
   `).all(...params).map(row => ({
     accountId: row.account_id,
     accountCode: row.account_code,
     accountName: row.account_name,
+    coaId: row.coa_id || '',
+    coaNumber: row.coa_number || '',
+    coaName: row.coa_name || '',
+    coaActive: row.coa_active === null || row.coa_active === undefined ? false : Boolean(row.coa_active),
     transactionScope: row.transaction_scope,
     active: Boolean(row.active),
     transactionCount: Number(row.transaction_count),
@@ -1295,7 +1346,31 @@ function queryAccountSummary(query = {}) {
     totalAdjustment: sum.totalAdjustment + row.totalAdjustment,
     netAmount: sum.netAmount + row.netAmount
   }), { transactionCount: 0, totalIn: 0, totalOut: 0, totalAdjustment: 0, netAmount: 0 });
-  return { startDate, endDate, accountId, rows, totals };
+  const coaMap = new Map();
+  for (const row of rows) {
+    const key = row.coaId || 'UNMAPPED';
+    if (!coaMap.has(key)) coaMap.set(key, {
+      coaId: row.coaId,
+      coaNumber: row.coaNumber || 'BELUM DIPETAKAN',
+      coaName: row.coaName || 'Akun kas belum terhubung ke COA',
+      active: row.coaId ? row.coaActive : false,
+      accountCount: 0, transactionCount: 0, totalIn: 0, totalOut: 0, totalAdjustment: 0, netAmount: 0,
+      accounts: []
+    });
+    const coa = coaMap.get(key);
+    coa.accountCount += 1;
+    coa.transactionCount += row.transactionCount;
+    coa.totalIn += row.totalIn;
+    coa.totalOut += row.totalOut;
+    coa.totalAdjustment += row.totalAdjustment;
+    coa.netAmount += row.netAmount;
+    coa.accounts.push({ accountId: row.accountId, accountCode: row.accountCode, accountName: row.accountName, active: row.active });
+  }
+  const coaRows = [...coaMap.values()].sort((a, b) => a.coaNumber.localeCompare(b.coaNumber, 'id', { numeric: true }));
+  const coas = db.prepare('SELECT id,account_number,account_name,active FROM chart_of_accounts ORDER BY account_number').all().map(row => ({
+    coaId: row.id, accountNumber: row.account_number, accountName: row.account_name, active: Boolean(row.active)
+  }));
+  return { startDate, endDate, accountId, coaId, coas, rows, coaRows, totals };
 }
 
 app.get('/api/account-summary', authMiddleware, requirePermission('account_summary.view'), (req, res, next) => {
@@ -1321,15 +1396,20 @@ function queryAccountComparison(req, query = {}) {
   const params = [month1, month2];
   if (userId) { join.push('t.created_by=?'); params.push(userId); }
   const rows = db.prepare(`
-    SELECT a.id AS account_id,a.code AS account_code,a.name AS account_name,
+    SELECT a.id AS account_id,a.code AS account_code,a.name AS account_name,a.coa_id,
+      c.account_number AS coa_number,c.account_name AS coa_name,
       COALESCE(SUM(CASE WHEN substr(t.transaction_date,1,7)=? THEN t.amount ELSE 0 END),0) AS month_1,
       COALESCE(SUM(CASE WHEN substr(t.transaction_date,1,7)=? THEN t.amount ELSE 0 END),0) AS month_2
-    FROM accounts a LEFT JOIN transactions t ON ${join.join(' AND ')}
-    GROUP BY a.id,a.code,a.name ORDER BY a.code
+    FROM accounts a LEFT JOIN chart_of_accounts c ON c.id=a.coa_id
+    LEFT JOIN transactions t ON ${join.join(' AND ')}
+    GROUP BY a.id,a.code,a.name,a.coa_id,c.account_number,c.account_name ORDER BY COALESCE(c.account_number,'~'),a.code
   `).all(month1, month2, ...params).map(row => ({
     accountId: row.account_id,
     accountCode: row.account_code,
     accountName: row.account_name,
+    coaId: row.coa_id || '',
+    coaNumber: row.coa_number || '',
+    coaName: row.coa_name || '',
     month1Amount: Number(row.month_1),
     month2Amount: Number(row.month_2),
     difference: Number(row.month_2) - Number(row.month_1)
@@ -1672,9 +1752,10 @@ app.get('/api/umo', authMiddleware, (req, res, next) => {
       JOIN users u ON u.id=uo.user_id LEFT JOIN users au ON au.id=uo.approved_by ${canAll ? '' : 'WHERE uo.user_id=?'}
       ORDER BY uo.created_at DESC LIMIT 1000`).all(...(canAll ? [] : [req.auth.user.id]));
     const visibleIds = new Set(rawRows.map(row => row.id));
-    const correctionTransactionsByUmo = db.prepare(`SELECT t.*,a.name AS account_name,u.name AS created_by_name,'' AS approved_by_name
-      FROM transactions t JOIN accounts a ON a.id=t.account_id JOIN users u ON u.id=t.created_by
-      WHERE t.source_type='UMO' AND t.status='APPROVED'
+    const correctionTransactionsByUmo = db.prepare(`SELECT t.*,a.code AS account_code,a.name AS account_name,a.coa_id,c.account_number AS coa_number,c.account_name AS coa_name,
+      u.name AS created_by_name,'' AS approved_by_name
+      FROM transactions t JOIN accounts a ON a.id=t.account_id LEFT JOIN chart_of_accounts c ON c.id=a.coa_id
+      JOIN users u ON u.id=t.created_by WHERE t.source_type='UMO' AND t.status='APPROVED'
       AND NOT EXISTS(SELECT 1 FROM transaction_corrections c WHERE c.original_transaction_id=t.id AND c.status IN ('PENDING','APPROVED'))
       ORDER BY t.transaction_date,t.transaction_no`).all().reduce((map, row) => {
         if (!visibleIds.has(row.source_id)) return map;
@@ -2008,8 +2089,9 @@ app.get('/api/corrections', authMiddleware, (req, res, next) => {
       FROM transaction_corrections c JOIN transactions t ON t.id=c.original_transaction_id
       LEFT JOIN accounts pa ON pa.id=c.proposed_account_id JOIN users cu ON cu.id=c.created_by LEFT JOIN users au ON au.id=c.approved_by
       ${canAll ? '' : 'WHERE c.created_by=?'} ORDER BY c.created_at DESC LIMIT 1000`).all(...(canAll ? [] : [req.auth.user.id])).map(correctionPublic);
-    const transactions = db.prepare(`SELECT t.*,a.name AS account_name,u.name AS created_by_name,'' AS approved_by_name FROM transactions t
-      JOIN accounts a ON a.id=t.account_id JOIN users u ON u.id=t.created_by
+    const transactions = db.prepare(`SELECT t.*,a.code AS account_code,a.name AS account_name,a.coa_id,c.account_number AS coa_number,c.account_name AS coa_name,
+      u.name AS created_by_name,'' AS approved_by_name FROM transactions t
+      JOIN accounts a ON a.id=t.account_id LEFT JOIN chart_of_accounts c ON c.id=a.coa_id JOIN users u ON u.id=t.created_by
       WHERE t.status='APPROVED' ${canAll ? '' : 'AND t.created_by=?'}
       AND NOT EXISTS(SELECT 1 FROM transaction_corrections c WHERE c.original_transaction_id=t.id AND c.status IN ('PENDING','APPROVED'))
       ORDER BY t.transaction_date DESC,t.transaction_no DESC LIMIT 500`).all(...(canAll ? [] : [req.auth.user.id])).map(transactionPublic);
@@ -2234,15 +2316,78 @@ app.put('/api/admin/users/:userId/permissions', authMiddleware, requirePermissio
 // ---------- Super User: accounts, settings, audit ----------
 
 app.get('/api/accounts', authMiddleware, requirePermission('accounts.view'), (_req, res) => {
-  res.json({ accounts: db.prepare('SELECT * FROM accounts WHERE active=1 ORDER BY code').all().map(accountPublic) });
+  const accounts = db.prepare(`SELECT a.*,c.account_number AS coa_number,c.account_name AS coa_name
+    FROM accounts a LEFT JOIN chart_of_accounts c ON c.id=a.coa_id WHERE a.active=1 ORDER BY a.code`).all().map(accountPublic);
+  res.json({ accounts });
+});
+
+app.get('/api/admin/coa', authMiddleware, requirePermission('accounts.manage'), (_req, res) => {
+  res.json({ coas: db.prepare('SELECT * FROM chart_of_accounts ORDER BY account_number').all().map(coaAdminPublic) });
+});
+
+app.post('/api/admin/coa', authMiddleware, requirePermission('accounts.manage'), (req, res, next) => {
+  try {
+    const accountNumber = cleanText(req.body.accountNumber, 40).toUpperCase();
+    const accountName = cleanText(req.body.accountName, 120);
+    if (!accountNumber || !accountName) throw new AppError('Nomor dan nama akun COA wajib diisi.');
+    const id = newId('COA');
+    const now = nowIso();
+    db.prepare('INSERT INTO chart_of_accounts(id,account_number,account_name,active,updated_by,created_at,updated_at) VALUES(?,?,?,1,?,?,?)')
+      .run(id, accountNumber, accountName, req.auth.user.id, now, now);
+    audit(req.auth.user.id, 'CREATE', 'COA', id, '', { accountNumber, accountName, active: true }, 'Master COA dibuat');
+    res.status(201).json({ ok: true, coaId: id });
+  } catch (error) {
+    if (String(error.message).includes('UNIQUE')) return next(new AppError('Nomor akun COA sudah digunakan.'));
+    next(error);
+  }
+});
+
+app.patch('/api/admin/coa/:coaId', authMiddleware, requirePermission('accounts.manage'), (req, res, next) => {
+  try {
+    const target = db.prepare('SELECT * FROM chart_of_accounts WHERE id=?').get(req.params.coaId);
+    if (!target) throw new AppError('Akun COA tidak ditemukan.', 404);
+    const accountNumber = req.body.accountNumber === undefined ? target.account_number : cleanText(req.body.accountNumber, 40).toUpperCase();
+    const accountName = req.body.accountName === undefined ? target.account_name : cleanText(req.body.accountName, 120);
+    const active = req.body.active === undefined ? Number(target.active) : Number(toBoolean(req.body.active));
+    if (!accountNumber || !accountName) throw new AppError('Nomor dan nama akun COA wajib diisi.');
+    const usage = coaUsage(target.id);
+    if (!active && usage.activeLinkedCount > 0) {
+      throw new AppError('COA masih terhubung dengan akun kas aktif. Nonaktifkan atau pindahkan akun kas tersebut terlebih dahulu.', 409);
+    }
+    db.prepare('UPDATE chart_of_accounts SET account_number=?,account_name=?,active=?,updated_by=?,updated_at=? WHERE id=?')
+      .run(accountNumber, accountName, active, req.auth.user.id, nowIso(), target.id);
+    audit(req.auth.user.id, 'UPDATE', 'COA', target.id,
+      { accountNumber: target.account_number, accountName: target.account_name, active: Boolean(target.active) },
+      { accountNumber, accountName, active: Boolean(active) }, 'Master COA diperbarui');
+    res.json({ ok: true });
+  } catch (error) {
+    if (String(error.message).includes('UNIQUE')) return next(new AppError('Nomor akun COA sudah digunakan.'));
+    next(error);
+  }
+});
+
+app.delete('/api/admin/coa/:coaId', authMiddleware, requirePermission('accounts.manage'), (req, res, next) => {
+  try {
+    const target = db.prepare('SELECT * FROM chart_of_accounts WHERE id=?').get(req.params.coaId);
+    if (!target) throw new AppError('Akun COA tidak ditemukan.', 404);
+    const usage = coaUsage(target.id);
+    if (usage.linkedCount > 0) throw new AppError('COA masih terhubung dengan akun kas dan tidak dapat dihapus. Pindahkan akun kas terlebih dahulu.', 409);
+    db.prepare('DELETE FROM chart_of_accounts WHERE id=?').run(target.id);
+    audit(req.auth.user.id, 'DELETE', 'COA', target.id, { accountNumber: target.account_number, accountName: target.account_name }, '', 'Master COA dihapus');
+    res.json({ ok: true });
+  } catch (error) { next(error); }
 });
 
 app.get('/api/admin/accounts', authMiddleware, requirePermission('accounts.manage'), (_req, res) => {
-  res.json({ accounts: db.prepare('SELECT * FROM accounts ORDER BY code').all().map(accountAdminPublic) });
+  const accounts = db.prepare(`SELECT a.*,c.account_number AS coa_number,c.account_name AS coa_name
+    FROM accounts a LEFT JOIN chart_of_accounts c ON c.id=a.coa_id ORDER BY a.code`).all().map(accountAdminPublic);
+  const coas = db.prepare('SELECT * FROM chart_of_accounts ORDER BY account_number').all().map(coaAdminPublic);
+  res.json({ accounts, coas });
 });
 
 app.get('/api/admin/accounts.xlsx', authMiddleware, requirePermission('accounts.manage'), asyncRoute(async (req, res) => {
-  const rows = db.prepare('SELECT * FROM accounts ORDER BY code').all().map(row => ({
+  const rows = db.prepare(`SELECT a.*,c.account_number AS coa_number,c.account_name AS coa_name
+    FROM accounts a LEFT JOIN chart_of_accounts c ON c.id=a.coa_id ORDER BY a.code`).all().map(row => ({
     ...accountAdminPublic(row),
     usage: accountUsage(row.id)
   }));
@@ -2253,6 +2398,8 @@ app.get('/api/admin/accounts.xlsx', authMiddleware, requirePermission('accounts.
   sheet.columns = [
     { header: 'Kode', key: 'accountCode', width: 15 },
     { header: 'Nama Akun', key: 'accountName', width: 32 },
+    { header: 'Nomor COA', key: 'coaNumber', width: 18 },
+    { header: 'Nama Akun COA', key: 'coaName', width: 32 },
     { header: 'Cakupan Transaksi', key: 'transactionScope', width: 20 },
     { header: 'Limit Auto-Approval', key: 'approvalLimit', width: 22 },
     { header: 'Bukti Transaksi', key: 'receiptRequirement', width: 19 },
@@ -2282,7 +2429,7 @@ app.get('/api/admin/accounts.xlsx', authMiddleware, requirePermission('accounts.
   sheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F2747' } };
   sheet.getRow(1).alignment = { vertical: 'middle', horizontal: 'center' };
   sheet.getColumn('approvalLimit').numFmt = 'Rp #,##0;[Red]-Rp #,##0';
-  sheet.autoFilter = { from: 'A1', to: `M${Math.max(sheet.rowCount, 1)}` };
+  sheet.autoFilter = { from: 'A1', to: `O${Math.max(sheet.rowCount, 1)}` };
   audit(req.auth.user.id, 'EXPORT_ACCOUNTS_XLSX', 'ACCOUNT', 'ALL', '', { count: rows.length, format: 'xlsx' }, 'Daftar akun kas diekspor ke Excel');
   res.attachment(`Daftar_Akun_Kas_${localToday().replace(/-/g, '')}.xlsx`);
   res.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
@@ -2294,18 +2441,25 @@ app.post('/api/admin/accounts', authMiddleware, requirePermission('accounts.mana
   try {
     const code = cleanText(req.body.accountCode, 30).toUpperCase();
     const name = cleanText(req.body.accountName, 120);
+    const coaId = String(req.body.coaId || '').trim();
+    const coa = db.prepare('SELECT * FROM chart_of_accounts WHERE id=? AND active=1').get(coaId);
     const scope = String(req.body.transactionScope || 'BOTH').toUpperCase();
     const limit = Math.max(0, toAmount(req.body.approvalLimit));
-    if (!code || !name || !['MASUK', 'KELUAR', 'BOTH'].includes(scope)) throw new AppError('Data akun tidak valid.');
+    if (!code || !name || !coa || !['MASUK', 'KELUAR', 'BOTH'].includes(scope)) {
+      throw new AppError('Kode, nama, dan akun COA aktif wajib dipilih.');
+    }
     const id = newId('ACC');
     const now = nowIso();
-    db.prepare(`INSERT INTO accounts(id,code,name,transaction_scope,approval_limit,receipt_required,underlying_required,active,updated_by,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,1,?,?,?)`)
-      .run(id, code, name, scope, limit, Number(toBoolean(req.body.receiptRequired)), Number(toBoolean(req.body.underlyingRequired)), req.auth.user.id, now, now);
-    audit(req.auth.user.id, 'CREATE', 'ACCOUNT', id, '', { code, name, scope, limit, receiptRequired: toBoolean(req.body.receiptRequired), underlyingRequired: toBoolean(req.body.underlyingRequired) }, 'Akun kas dibuat');
+    db.prepare(`INSERT INTO accounts(id,code,name,coa_id,transaction_scope,approval_limit,receipt_required,underlying_required,active,updated_by,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,1,?,?,?)`)
+      .run(id, code, name, coa.id, scope, limit, Number(toBoolean(req.body.receiptRequired)), Number(toBoolean(req.body.underlyingRequired)), req.auth.user.id, now, now);
+    audit(req.auth.user.id, 'CREATE', 'ACCOUNT', id, '', {
+      code, name, coaId: coa.id, coaNumber: coa.account_number, scope, limit,
+      receiptRequired: toBoolean(req.body.receiptRequired), underlyingRequired: toBoolean(req.body.underlyingRequired)
+    }, 'Akun kas dibuat dan dihubungkan ke COA');
     res.status(201).json({ ok: true, accountId: id });
   } catch (error) {
-    if (String(error.message).includes('UNIQUE')) return next(new AppError('Kode akun sudah digunakan.'));
+    if (String(error.message).includes('UNIQUE')) return next(new AppError('Kode akun kas sudah digunakan.'));
     next(error);
   }
 });
@@ -2316,18 +2470,25 @@ app.patch('/api/admin/accounts/:accountId', authMiddleware, requirePermission('a
     if (!target) throw new AppError('Akun tidak ditemukan.', 404);
     const code = req.body.accountCode === undefined ? target.code : cleanText(req.body.accountCode, 30).toUpperCase();
     const name = req.body.accountName === undefined ? target.name : cleanText(req.body.accountName, 120);
+    const coaId = req.body.coaId === undefined ? (target.coa_id || '') : String(req.body.coaId || '').trim();
+    const coa = coaId ? db.prepare('SELECT * FROM chart_of_accounts WHERE id=?').get(coaId) : null;
     const scope = req.body.transactionScope === undefined ? target.transaction_scope : String(req.body.transactionScope).toUpperCase();
     const limit = req.body.approvalLimit === undefined ? target.approval_limit : Math.max(0, toAmount(req.body.approvalLimit));
     const required = req.body.receiptRequired === undefined ? target.receipt_required : Number(toBoolean(req.body.receiptRequired));
     const underlyingRequired = req.body.underlyingRequired === undefined ? target.underlying_required : Number(toBoolean(req.body.underlyingRequired));
     const active = req.body.active === undefined ? target.active : Number(toBoolean(req.body.active));
     if (!code || !name || !['MASUK', 'KELUAR', 'BOTH'].includes(scope)) throw new AppError('Data akun tidak valid.');
-    db.prepare('UPDATE accounts SET code=?,name=?,transaction_scope=?,approval_limit=?,receipt_required=?,underlying_required=?,active=?,updated_by=?,updated_at=? WHERE id=?')
-      .run(code, name, scope, limit, required, underlyingRequired, active, req.auth.user.id, nowIso(), target.id);
-    audit(req.auth.user.id, 'UPDATE', 'ACCOUNT', target.id, accountPublic(target), { code, name, scope, limit, required, underlyingRequired, active }, 'Akun kas diperbarui');
+    if (req.body.coaId !== undefined && (!coa || (!coa.active && coa.id !== target.coa_id))) {
+      throw new AppError('Pilih akun COA yang aktif.');
+    }
+    db.prepare('UPDATE accounts SET code=?,name=?,coa_id=?,transaction_scope=?,approval_limit=?,receipt_required=?,underlying_required=?,active=?,updated_by=?,updated_at=? WHERE id=?')
+      .run(code, name, coaId || null, scope, limit, required, underlyingRequired, active, req.auth.user.id, nowIso(), target.id);
+    audit(req.auth.user.id, 'UPDATE', 'ACCOUNT', target.id, accountPublic(target), {
+      code, name, coaId: coaId || '', coaNumber: coa?.account_number || '', scope, limit, required, underlyingRequired, active
+    }, 'Akun kas diperbarui');
     res.json({ ok: true });
   } catch (error) {
-    if (String(error.message).includes('UNIQUE')) return next(new AppError('Kode akun sudah digunakan.'));
+    if (String(error.message).includes('UNIQUE')) return next(new AppError('Kode akun kas sudah digunakan.'));
     next(error);
   }
 });
@@ -2727,10 +2888,35 @@ app.get('/api/reports/account-summary.:format', authMiddleware, requirePermissio
   if (format === 'xlsx') {
     const workbook = new ExcelJS.Workbook();
     workbook.creator = getSetting('COMPANY_NAME', DEFAULT_COMPANY_NAME);
-    const sheet = workbook.addWorksheet('Rekap Dana per Akun', { views: [{ state: 'frozen', ySplit: 1 }] });
+    const coaSheet = workbook.addWorksheet('Rekap per COA', { views: [{ state: 'frozen', ySplit: 1 }] });
+    coaSheet.columns = [
+      { header: 'Nomor COA', key: 'coaNumber', width: 18 },
+      { header: 'Nama Akun COA', key: 'coaName', width: 34 },
+      { header: 'Akun Kas Terhubung', key: 'linkedAccounts', width: 48 },
+      { header: 'Jumlah Akun Kas', key: 'accountCount', width: 18 },
+      { header: 'Jumlah Transaksi', key: 'transactionCount', width: 18 },
+      { header: 'Dana Masuk', key: 'totalIn', width: 18 },
+      { header: 'Dana Keluar', key: 'totalOut', width: 18 },
+      { header: 'Penyesuaian', key: 'totalAdjustment', width: 18 },
+      { header: 'Neto', key: 'netAmount', width: 18 }
+    ];
+    data.coaRows.forEach(row => coaSheet.addRow({
+      ...row,
+      linkedAccounts: row.accounts.map(account => account.accountCode + ' — ' + account.accountName).join('; ')
+    }));
+    const coaTotalRow = coaSheet.addRow({ coaNumber: 'TOTAL', coaName: period, ...data.totals });
+    coaSheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    coaSheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F2747' } };
+    coaTotalRow.font = { bold: true };
+    coaTotalRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEAF2FF' } };
+    ['totalIn', 'totalOut', 'totalAdjustment', 'netAmount'].forEach(key => { coaSheet.getColumn(key).numFmt = 'Rp #,##0;[Red]-Rp #,##0'; });
+
+    const sheet = workbook.addWorksheet('Rincian Akun Kas', { views: [{ state: 'frozen', ySplit: 1 }] });
     sheet.columns = [
-      { header: 'Kode', key: 'accountCode', width: 15 },
-      { header: 'Nama Akun', key: 'accountName', width: 30 },
+      { header: 'Nomor COA', key: 'coaNumber', width: 18 },
+      { header: 'Nama Akun COA', key: 'coaName', width: 30 },
+      { header: 'Kode Akun Kas', key: 'accountCode', width: 18 },
+      { header: 'Nama Akun Kas', key: 'accountName', width: 30 },
       { header: 'Cakupan', key: 'transactionScope', width: 15 },
       { header: 'Status Akun', key: 'accountStatus', width: 14 },
       { header: 'Jumlah Transaksi', key: 'transactionCount', width: 18 },
@@ -2739,8 +2925,8 @@ app.get('/api/reports/account-summary.:format', authMiddleware, requirePermissio
       { header: 'Penyesuaian', key: 'totalAdjustment', width: 18 },
       { header: 'Neto', key: 'netAmount', width: 18 }
     ];
-    data.rows.forEach(row => sheet.addRow({ ...row, accountStatus: row.active ? 'Aktif' : 'Nonaktif' }));
-    const totalRow = sheet.addRow({ accountCode: 'TOTAL', accountName: period, ...data.totals });
+    data.rows.forEach(row => sheet.addRow({ ...row, coaNumber: row.coaNumber || 'BELUM DIPETAKAN', accountStatus: row.active ? 'Aktif' : 'Nonaktif' }));
+    const totalRow = sheet.addRow({ coaNumber: 'TOTAL', accountName: period, ...data.totals });
     sheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
     sheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F2747' } };
     totalRow.font = { bold: true };
@@ -2753,11 +2939,21 @@ app.get('/api/reports/account-summary.:format', authMiddleware, requirePermissio
 
   res.attachment(`Rekap_Dana_Akun_${stamp}.pdf`); res.type('application/pdf');
   const doc = new PDFDocument({ size: 'A4', margin: 34, layout: 'landscape' }); doc.pipe(res);
-  doc.fontSize(17).fillColor('#0f2747').text('Rekap Dana per Akun');
+  doc.fontSize(17).fillColor('#0f2747').text('Rekap Dana per COA dan Akun Kas');
   doc.fontSize(9).fillColor('#64748b').text(`${getSetting('COMPANY_NAME', DEFAULT_COMPANY_NAME)} | Periode: ${period}`); doc.moveDown();
-  const columns = [34, 92, 215, 282, 338, 430, 522, 614];
+  doc.fontSize(11).fillColor('#0f2747').text('Ringkasan per COA'); doc.moveDown(0.3);
+  for (const row of data.coaRows) {
+    if (doc.y > 515) doc.addPage();
+    const linked = row.accounts.map(account => account.accountCode).join(', ') || '-';
+    doc.fontSize(8).fillColor('#172033').font('Helvetica-Bold').text(`${row.coaNumber} — ${row.coaName}`);
+    doc.font('Helvetica').fontSize(7.3).fillColor('#64748b').text(`Akun kas: ${linked} | Transaksi: ${row.transactionCount} | Masuk: Rp ${row.totalIn.toLocaleString('id-ID')} | Keluar: Rp ${row.totalOut.toLocaleString('id-ID')} | Neto: Rp ${row.netAmount.toLocaleString('id-ID')}`);
+    doc.moveDown(0.45);
+  }
+  doc.addPage();
+  doc.fontSize(11).fillColor('#0f2747').font('Helvetica-Bold').text('Rincian per Akun Kas'); doc.moveDown(0.5);
+  const columns = [34, 130, 285, 350, 405, 500, 592, 684];
   const widths = columns.map((x, index) => (columns[index + 1] || 807) - x - 5);
-  const headers = ['Kode', 'Nama akun', 'Cakupan', 'Jml.', 'Masuk', 'Keluar', 'Penyesuaian', 'Neto'];
+  const headers = ['COA', 'Akun Kas', 'Cakupan', 'Jml.', 'Masuk', 'Keluar', 'Penyesuaian', 'Neto'];
   const rupiah = amount => `Rp ${Number(amount).toLocaleString('id-ID')}`;
   const drawHeader = () => {
     const top = doc.y;
@@ -2770,7 +2966,7 @@ app.get('/api/reports/account-summary.:format', authMiddleware, requirePermissio
   for (const row of reportRows) {
     if (doc.y > 535) { doc.addPage(); drawHeader(); }
     const y = doc.y;
-    const values = [row.accountCode, row.accountName, row.transactionScope, row.transactionCount, rupiah(row.totalIn), rupiah(row.totalOut), rupiah(row.totalAdjustment), rupiah(row.netAmount)];
+    const values = [row.total ? row.accountCode : (row.coaNumber || 'BELUM DIPETAKAN'), row.total ? row.accountName : `${row.accountCode} — ${row.accountName}`, row.transactionScope, row.transactionCount, rupiah(row.totalIn), rupiah(row.totalOut), rupiah(row.totalAdjustment), rupiah(row.netAmount)];
     if (row.total) doc.rect(34, y - 3, 773, 23).fill('#eaf2ff');
     values.forEach((value, index) => doc.fontSize(7.3).fillColor('#172033').font(row.total ? 'Helvetica-Bold' : 'Helvetica').text(String(value ?? ''), columns[index], y, { width: widths[index], height: 18, ellipsis: true }));
     doc.y = y + 23;
@@ -2792,7 +2988,8 @@ app.get('/api/reports/mutations.:format', authMiddleware, asyncRoute(async (req,
     sheet.columns = [
       { header: 'Tanggal', key: 'entryDate', width: 13 }, { header: 'No. Referensi', key: 'referenceNo', width: 23 },
       { header: 'Pengguna', key: 'userName', width: 22 }, { header: 'Sumber', key: 'sourceType', width: 20 },
-      { header: 'Akun', key: 'accountName', width: 22 }, { header: 'Keterangan', key: 'description', width: 38 },
+      { header: 'Akun Kas', key: 'accountName', width: 22 }, { header: 'Nomor COA', key: 'coaNumber', width: 16 },
+      { header: 'Nama Akun COA', key: 'coaName', width: 28 }, { header: 'Keterangan', key: 'description', width: 38 },
       { header: 'Masuk', key: 'incoming', width: 16 }, { header: 'Keluar', key: 'outgoing', width: 16 },
       { header: 'Saldo', key: 'balanceAfter', width: 18 }
     ];
@@ -2811,7 +3008,7 @@ app.get('/api/reports/mutations.:format', authMiddleware, asyncRoute(async (req,
   for (const row of rows) {
     if (doc.y > 530) doc.addPage();
     doc.fontSize(8).fillColor('#172033').text(`${row.entryDate}  ${row.referenceNo}  ${row.userName}`, { continued: false });
-    doc.fontSize(7.5).fillColor('#64748b').text(`${row.description} | Masuk: ${row.direction === 'IN' ? `Rp ${row.amount.toLocaleString('id-ID')}` : '-'} | Keluar: ${row.direction === 'OUT' ? `Rp ${row.amount.toLocaleString('id-ID')}` : '-'} | Saldo: Rp ${row.balanceAfter.toLocaleString('id-ID')}`);
+    doc.fontSize(7.5).fillColor('#64748b').text(`${row.description}${row.coaNumber ? ` | COA: ${row.coaNumber} — ${row.coaName}` : ''} | Masuk: ${row.direction === 'IN' ? `Rp ${row.amount.toLocaleString('id-ID')}` : '-'} | Keluar: ${row.direction === 'OUT' ? `Rp ${row.amount.toLocaleString('id-ID')}` : '-'} | Saldo: Rp ${row.balanceAfter.toLocaleString('id-ID')}`);
     doc.moveDown(0.5);
   }
   doc.end();
@@ -2832,7 +3029,10 @@ app.get('/api/reports/ledger.:format', authMiddleware, asyncRoute(async (req, re
       { header: 'No. Transaksi', key: 'transactionNo', width: 22 },
       { header: 'Tanggal', key: 'transactionDate', width: 13 },
       { header: 'Jenis', key: 'type', width: 13 },
-      { header: 'Akun', key: 'accountName', width: 22 },
+      { header: 'Kode Akun Kas', key: 'accountCode', width: 18 },
+      { header: 'Nama Akun Kas', key: 'accountName', width: 22 },
+      { header: 'Nomor COA', key: 'coaNumber', width: 16 },
+      { header: 'Nama Akun COA', key: 'coaName', width: 26 },
       { header: 'Nominal', key: 'amount', width: 16 },
       { header: 'Status', key: 'status', width: 13 },
       { header: 'Pihak Terkait', key: 'counterparty', width: 22 },
@@ -2868,7 +3068,7 @@ app.get('/api/reports/ledger.:format', authMiddleware, asyncRoute(async (req, re
   for (const row of rows) {
     if (doc.y > 535) { doc.addPage(); drawHeader(); }
     const y = doc.y;
-    const values = [row.transactionNo, row.transactionDate, row.type, row.accountName, `Rp ${Number(row.amount).toLocaleString('id-ID')}`, row.status, row.createdByName, row.description];
+    const values = [row.transactionNo, row.transactionDate, row.type, `${row.accountCode || ''} ${row.accountName || ''}${row.coaNumber ? ` | COA ${row.coaNumber}` : ''}`, `Rp ${Number(row.amount).toLocaleString('id-ID')}`, row.status, row.createdByName, row.description];
     values.forEach((value, i) => doc.fontSize(7.5).fillColor('#172033').text(String(value || ''), columns[i], y, { width: (columns[i + 1] || 771) - columns[i] - 5, height: 24, ellipsis: true }));
     doc.moveTo(36, y + 27).lineTo(771, y + 27).strokeColor('#d8e0ea').stroke();
     doc.y = y + 31;

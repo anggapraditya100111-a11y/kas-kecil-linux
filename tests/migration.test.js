@@ -48,6 +48,9 @@ test('database v1.0 dimigrasikan tanpa kehilangan transaksi', () => {
   assert.equal(db.prepare("SELECT value FROM settings WHERE key='THEME_COLOR'").get().value, '#1d4ed8');
   assert.equal(db.prepare("SELECT value FROM settings WHERE key='COMPANY_LOGO_FILE'").get().value, '');
   assert(db.prepare('PRAGMA table_info(accounts)').all().some(column => column.name === 'underlying_required'));
+  assert(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chart_of_accounts'").get(), 'chart_of_accounts belum dibuat');
+  assert(db.prepare('PRAGMA table_info(accounts)').all().some(column => column.name === 'coa_id'), 'accounts.coa_id belum dibuat');
+  assert.equal(db.prepare("SELECT coa_id FROM accounts WHERE id='ACC-OLD'").get().coa_id, null, 'Akun lama harus tetap valid meski belum dipetakan');
   assert(db.prepare('PRAGMA table_info(transactions)').all().some(column => column.name === 'underlying_path'));
   for (const column of ['email', 'auth_source', 'access_subject', 'access_groups_json', 'access_last_sync_at']) {
     assert(db.prepare('PRAGMA table_info(users)').all().some(item => item.name === column), `users.${column} belum dibuat`);

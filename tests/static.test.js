@@ -10,6 +10,7 @@ const client = fs.readFileSync('public/app.js', 'utf8');
 const styles = fs.readFileSync('public/styles.css', 'utf8');
 const compose = fs.readFileSync('docker-compose.yml', 'utf8');
 const server = fs.readFileSync('src/server.js', 'utf8');
+const database = fs.readFileSync('src/db.js', 'utf8');
 const accessSource = fs.readFileSync('src/access.js', 'utf8');
 const isPrivateSource = fs.existsSync('docker-compose.public.yml');
 const publicCompose = fs.readFileSync(isPrivateSource ? 'docker-compose.public.yml' : 'docker-compose.yml', 'utf8');
@@ -159,8 +160,20 @@ test('UMO dapat dikoreksi atau dihapus secara terkontrol oleh Super User', () =>
   assert.match(server, /UMO yang sedang atau sudah dipertanggungjawabkan tidak dapat dihapus/);
 });
 
+test('Master COA memetakan banyak akun kas dengan satu COA per akun', () => {
+  assert.match(client, /Master COA/);
+  assert.match(client, /function renderCoa/);
+  assert.match(client, /linkedAccounts/);
+  assert.match(server, /api\/admin\/coa/);
+  assert.match(server, /coaUsage/);
+  assert.match(server, /Rekap per COA/);
+  assert.match(database, /CREATE TABLE IF NOT EXISTS chart_of_accounts/);
+  assert.match(database, /FOREIGN KEY\(coa_id\) REFERENCES chart_of_accounts\(id\)/);
+  assert.doesNotMatch(database, /UNIQUE\s*\(\s*coa_id\s*\)/);
+});
+
 test('rekap dana per akun menyediakan filter dan export', () => {
-  assert.match(client, /Rekap Dana per Akun/);
+  assert.match(client, /Rekap Dana per COA & Akun/);
   assert.match(client, /account-summary-start/);
   assert.match(client, /reports\/account-summary/);
   assert.match(server, /queryAccountSummary/);
@@ -199,8 +212,8 @@ test('reset database dilindungi dan selalu membuat backup historical', () => {
 });
 
 test('aset frontend domain tidak tertahan cache versi lama', () => {
-  assert.match(html, /styles\.css\?v=1\.7\.3/);
-  assert.match(html, /app\.js\?v=1\.7\.3/);
+  assert.match(html, /styles\.css\?v=1\.7\.4/);
+  assert.match(html, /app\.js\?v=1\.7\.4/);
   assert.match(server, /cacheControl: false/);
   assert.match(server, /isShell \? 'no-store' : 'no-cache, must-revalidate'/);
   assert.doesNotMatch(server, /maxAge: process\.env\.NODE_ENV === 'production' \? '1h'/);
