@@ -1,6 +1,6 @@
 Kas Kecil untuk Ubuntu dan Linux
-Versi: 1.7.4
-Tanggal: 2026-11-11
+Versi: 1.7.5
+Tanggal: 2026-11-30
 Arsitektur: amd64
 Port default: 8090
 Database: SQLite WAL

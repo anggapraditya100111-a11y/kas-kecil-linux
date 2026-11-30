@@ -91,7 +91,7 @@ async function renderPublicApproval() {
   const page = document.getElementById('public-approval-page');
   const row = await api(`/api/public/approvals/${encodeURIComponent(approvalToken)}`);
   const unavailable = row.decision !== 'PENDING';
-  const receipt = row.receiptUrl
+  const receipt = row.receipts?.length > 1 ? receiptGallery(row.receipts) : row.receiptUrl
     ? (String(row.receiptMime).startsWith('image/')
       ? `<div class="public-receipt"><img src="${escapeHtml(row.receiptUrl)}" alt="Bukti transaksi"></div>`
       : `<div class="public-receipt"><iframe src="${escapeHtml(row.receiptUrl)}" title="Bukti transaksi"></iframe><a class="btn btn-ghost" href="${escapeHtml(row.receiptUrl)}" target="_blank" rel="noopener">Buka bukti</a></div>`)
@@ -112,6 +112,7 @@ async function renderPublicApproval() {
       <p><strong>Pihak terkait:</strong> ${escapeHtml(row.counterparty || '-')}</p>
       ${row.dueDate ? `<p><strong>Batas pertanggungjawaban:</strong> ${escapeHtml(row.dueDate)}</p>` : ''}
       <p><strong>Keterangan:</strong><br>${escapeHtml(row.description || '-')}</p></div>
+      ${expenseApprovalDetails(row.expenseApproval)}
       <h3>Bukti transaksi</h3>${receipt}
       ${row.entityType === 'TRANSACTION' ? `<h3 style="margin-top:18px">Underlying document</h3>${underlying}` : ''}
     </div>
@@ -551,6 +552,7 @@ function openMobileTransactionChooser() {
 
 async function openPage(pageId) {
   if (!allowedPage(pageId)) return toast('Anda tidak memiliki akses ke menu tersebut.', true);
+  disposeTransactionReceiptPreviews();
   state.currentPage = pageId;
   document.body.classList.toggle('mobile-home-active', pageId === 'dashboard');
   renderMobileNavigation();
@@ -649,58 +651,59 @@ async function renderBudget(periodMonth = '') {
   const query = periodMonth ? `?periodMonth=${encodeURIComponent(periodMonth)}` : '';
   const data = await api(`/api/budgets/current${query}`);
   state.budget = data.periodMonth === data.openPeriodMonth ? data : state.budget;
-  const editable = data.canManage && data.periodStatus === 'OPEN';
-  const periodOptions = data.periods.map(period => `<option value="${escapeHtml(period.periodMonth)}" ${period.periodMonth === data.periodMonth ? 'selected' : ''}>${escapeHtml(monthLabel(period.periodMonth))} — ${escapeHtml(period.status)}</option>`).join('');
+  const editable = data.canManage && ['OPEN', 'SCHEDULED'].includes(data.periodStatus);
+  const periodOptions = data.periods.map(period => `<option value="${escapeHtml(period.periodMonth)}" ${period.periodMonth === data.periodMonth ? 'selected' : ''}>${escapeHtml(monthLabel(period.periodMonth))} — ${period.status === 'SCHEDULED' ? 'Periode mendatang' : period.status === 'OPEN' ? 'Terbuka' : 'Ditutup'}</option>`).join('');
   const allocationRows = data.allocations.map(row => `<tr>
-    <td><strong>${escapeHtml(row.accountCode)}</strong><br><span class="muted">${escapeHtml(row.accountName)}</span></td>
-    <td>${editable ? `<input class="budget-percentage" data-budget-account="${escapeHtml(row.accountId)}" type="number" min="0" max="100" step="0.01" value="${row.percentage}">` : `${Number(row.percentage).toLocaleString('id-ID')}%`}</td>
-    <td class="amount">${money(row.allocatedAmount)}</td><td class="amount amount-out">${money(row.usedAmount)}</td>
-    <td class="amount">${money(row.pendingAmount)}</td><td class="amount ${row.remainingAmount < 0 ? 'amount-out' : 'amount-in'}">${money(row.remainingAmount)}</td>
+    <td><strong>${escapeHtml(row.accountCode)}</strong><br><span class="muted">${escapeHtml(row.accountName)}${row.active ? '' : ' (nonaktif)'}</span></td>
+    <td>${row.coaNumber ? `${escapeHtml(row.coaNumber)} — ${escapeHtml(row.coaName)}` : '—'}</td>
+    <td>${editable && row.canSetTarget ? `<input class="budget-target" data-budget-account="${escapeHtml(row.accountId)}" type="text" inputmode="numeric" autocomplete="off" placeholder="Belum diatur" aria-label="Target ${escapeHtml(row.accountCode)}" value="${row.targetConfigured ? (formatMoneyInput(row.targetAmount) || '0') : ''}">` : (row.targetConfigured ? money(row.targetAmount) : '—')}</td>
+    <td class="amount amount-out">${money(row.usedAmount)}</td><td class="amount">${money(row.pendingAmount)}</td>
+    <td class="amount ${row.overTarget ? 'amount-out' : 'amount-in'}">${row.targetConfigured ? money(row.projectedRemainingAmount) : '—'}${row.overTarget ? '<br>Melampaui target' : ''}</td>
   </tr>`).join('');
   document.getElementById('page').innerHTML = `
-    <div class="page-head"><div><h2>Pagu Kas</h2><p>Pagu bulanan merupakan informasi dan pengingat; transaksi tetap dapat diajukan saat pagu terlampaui.</p></div>
-      <div class="field"><label>Periode</label><select id="budget-period">${periodOptions}</select></div></div>
+    <div class="page-head"><div><h2>Pagu Kas</h2><p>Target global dan per akun berlaku setiap bulan sampai diganti. Jika target akun terlampaui, pengeluaran tetap bisa diajukan dan perlu approval.</p></div>
+      <div class="field"><label for="budget-period">Periode</label><select id="budget-period">${periodOptions}</select></div></div>
     ${data.openPeriodMonth !== data.currentCalendarMonth ? `<div class="notice warn"><strong>Periode terbuka masih ${escapeHtml(monthLabel(data.openPeriodMonth))}.</strong> Transaksi bulan baru terkunci sampai End of Month diselesaikan.</div>` : ''}
     <div class="grid-4 summary-metrics">
-      <div class="card metric"><span>Total pagu</span><strong>${money(data.totalBudget)}</strong></div>
+      <div class="card metric"><span>Target global</span><strong>${data.configured ? money(data.totalBudget) : 'Belum diatur'}</strong></div>
       <div class="card metric out"><span>Terpakai approved</span><strong>${money(data.totals.usedAmount)}</strong></div>
       <div class="card metric pending"><span>Masih pending</span><strong>${money(data.totals.pendingAmount)}</strong></div>
-      <div class="card metric in"><span>Sisa pagu</span><strong>${money(data.totals.remainingAmount)}</strong></div>
+      <div class="card metric ${data.globalRemainingAmount < 0 ? 'out' : 'in'}"><span>Sisa global setelah pending</span><strong>${data.configured ? money(data.globalRemainingAmount) : '—'}</strong></div>
     </div>
     <div class="card"><form id="budget-form">
-      ${editable ? `<div class="grid-2"><div class="field"><label>Total pagu kas bulan ini</label><input id="budget-total" class="money-input" type="text" inputmode="numeric" value="${formatMoneyInput(data.totalBudget)}" required></div>
-        <div class="notice"><strong>Total persentase:</strong> <span id="budget-percentage-total">${data.allocations.reduce((sum, row) => sum + row.percentage, 0).toLocaleString('id-ID')}%</span></div></div>` : ''}
-      <div class="table-wrap"><table><thead><tr><th>Kode/Nama Akun</th><th>Persentase</th><th>Alokasi</th><th>Terpakai</th><th>Pending</th><th>Sisa</th></tr></thead><tbody>${allocationRows || `<tr><td colspan="6">Belum ada akun Kas Keluar aktif.</td></tr>`}</tbody></table></div>
-      ${editable ? '<div class="actions" style="margin-top:14px"><button class="btn btn-primary" type="submit">Simpan Pagu Kas</button></div>' : ''}
+      ${data.effectiveFrom ? `<p class="muted">Nominal ini berlaku sejak ${escapeHtml(monthLabel(data.effectiveFrom))}.</p>` : ''}
+      ${editable ? `<div class="grid-2"><div class="field"><label for="budget-total">Target global (Rp)</label><input id="budget-total" class="money-input" type="text" inputmode="numeric" value="${formatMoneyInput(data.totalBudget)}" required></div>
+        <div class="notice">Perubahan berlaku mulai ${escapeHtml(monthLabel(data.periodMonth))} sampai ada perubahan lagi. Kosongkan target akun jika tidak ingin memakai pemicu ini. Isi 0 jika setiap pengeluaran pada akun tersebut perlu approval.</div></div>` : ''}
+      <div class="table-wrap"><table><thead><tr><th>Kode/Nama Akun</th><th>COA</th><th>Target akun (Rp)</th><th>Approved</th><th>Pending</th><th>Sisa setelah pending</th></tr></thead><tbody>${allocationRows || `<tr><td colspan="6">Belum ada akun Kas Keluar aktif.</td></tr>`}</tbody></table></div>
+      ${editable ? '<div class="actions" style="margin-top:14px"><button class="btn btn-primary" type="submit">Simpan Target Bulanan</button></div>' : ''}
     </form></div>
     ${(data.canClose || data.canReopen) ? `<div class="card"><div class="page-head"><div><h3>Periode Bulanan</h3><p>Penutupan periode memindahkan snapshot saldo akhir menjadi saldo awal periode berikutnya.</p></div>
       ${data.canClose && data.periodStatus === 'OPEN' ? '<button id="run-eom" class="btn btn-danger">Jalankan End of Month</button>' : ''}</div>
-      ${periodHistoryTable(data.periods, data.canReopen)}</div>` : ''}`;
-  document.getElementById('budget-period').addEventListener('change', event => renderBudget(event.target.value));
+      ${periodHistoryTable(data.periods.filter(period => period.status !== 'SCHEDULED'), data.canReopen)}</div>` : ''}`;
+  document.getElementById('budget-period').addEventListener('change', event => renderBudget(event.target.value).catch(error => toast(error.message, true)));
   if (editable) {
     document.getElementById('budget-form').addEventListener('submit', saveBudget);
-    document.querySelectorAll('.budget-percentage').forEach(input => input.addEventListener('input', updateBudgetPercentageTotal));
+    document.querySelectorAll('.budget-target').forEach(input => input.addEventListener('input', () => {
+      const raw = input.value.replace(/[^\d]/g, '');
+      input.value = raw && Number.isSafeInteger(Number(raw)) ? Number(raw).toLocaleString('id-ID') : raw;
+    }));
   }
   document.getElementById('run-eom')?.addEventListener('click', runEndOfMonth);
   document.querySelectorAll('[data-reopen-period]').forEach(button => button.addEventListener('click', () => reopenPeriod(button.dataset.reopenPeriod)));
 }
 
-function updateBudgetPercentageTotal() {
-  const total = [...document.querySelectorAll('.budget-percentage')].reduce((sum, input) => sum + Number(String(input.value).replace(',', '.') || 0), 0);
-  const target = document.getElementById('budget-percentage-total');
-  if (target) target.textContent = `${total.toLocaleString('id-ID', { maximumFractionDigits: 2 })}%`;
-}
-
 async function saveBudget(event) {
   event.preventDefault();
-  const allocations = [...document.querySelectorAll('.budget-percentage')].map(input => ({
+  const periodMonth = value('budget-period');
+  const allocations = [...document.querySelectorAll('.budget-target')].filter(input => input.value !== '').map(input => ({
     accountId: input.dataset.budgetAccount,
-    percentageBps: Math.round(Number(String(input.value).replace(',', '.') || 0) * 100)
+    targetAmount: Number(input.value.replace(/\D/g, ''))
   }));
+  if (allocations.some(row => !Number.isSafeInteger(row.targetAmount))) return toast('Nominal target akun terlalu besar.', true);
   setLoading(true);
   try {
-    await api(`/api/budgets/${encodeURIComponent(value('budget-period'))}`, { method: 'PUT', body: { totalBudget: parseMoney(value('budget-total')), allocations } });
-    toast('Pagu kas berhasil disimpan.'); await bootstrap(); await renderBudget(value('budget-period'));
+    await api(`/api/budgets/${encodeURIComponent(periodMonth)}`, { method: 'PUT', body: { totalBudget: parseMoney(value('budget-total')), allocationMethod: 'NOMINAL', allocations } });
+    toast('Target bulanan berhasil disimpan.'); await bootstrap(); await renderBudget(periodMonth);
   } catch (error) { toast(error.message, true); } finally { setLoading(false); }
 }
 
@@ -741,7 +744,7 @@ function renderTransaction() {
         </div>
         <div class="grid-2"><div class="field"><label for="tx-amount">Nominal (Rp)</label><input id="tx-amount" class="money-input" name="amount" type="text" inputmode="numeric" autocomplete="off" placeholder="0" required><small class="muted">Pemisah ribuan tampil otomatis, contoh: 1.000.000</small></div><div class="field"><label for="tx-counterparty">Pihak terkait</label><input id="tx-counterparty" name="counterparty" maxlength="150"></div></div>
         <div class="field"><label for="tx-description">Keterangan</label><textarea id="tx-description" name="description" maxlength="500" required></textarea></div>
-        ${receiptPicker('tx-receipt', `Bukti transaksi (maks. ${state.config.maxUploadMb} MB)`)}
+        ${transactionReceiptPicker()}
         ${receiptPicker('tx-underlying', `Underlying document dasar pengeluaran, gambar/PDF (maks. ${state.config.maxUploadMb} MB)`, 'underlyingDocument')}
         <div id="tx-result"></div><button class="btn btn-primary" type="submit" ${state.accounts.length ? '' : 'disabled'}>Simpan transaksi</button>
       </form>
@@ -754,8 +757,10 @@ function renderTransaction() {
   type.addEventListener('change', updateAccountOptions);
   document.getElementById('tx-account').addEventListener('change', updateTransactionAccountInfo);
   updateAccountOptions();
-  bindReceiptPickers(document.getElementById('transaction-form'));
-  document.getElementById('transaction-form').addEventListener('submit', submitTransaction);
+  const form = document.getElementById('transaction-form');
+  bindReceiptPickers(form);
+  bindTransactionReceiptPicker(form);
+  form.addEventListener('submit', submitTransaction);
 }
 
 function updateAccountOptions() {
@@ -772,7 +777,7 @@ function updateTransactionAccountInfo() {
   if (!account) { target.textContent = ''; return; }
   const budget = state.budget?.allocations?.find(item => item.accountId === account.accountId);
   const requirements = [account.receiptRequired ? 'bukti wajib' : 'bukti opsional', account.underlyingRequired ? 'underlying document wajib' : 'underlying document opsional'];
-  target.textContent = `${requirements.join(' • ')}${budget ? ` • sisa pagu ${money(budget.remainingAmount)} (pending ${money(budget.pendingAmount)})` : ' • pagu belum ditetapkan'}`;
+  target.textContent = `${requirements.join(' • ')}${budget?.targetConfigured ? ` • sisa target setelah pending ${money(budget.projectedRemainingAmount)}` : ''}`;
 }
 
 async function submitTransaction(event) {
@@ -783,23 +788,24 @@ async function submitTransaction(event) {
   let saved = false;
   let failure = null;
   try {
-    const form = new FormData(event.currentTarget);
+    const form = new FormData(submission.form);
     form.set('amount', String(parseMoney(value('tx-amount'))));
     form.delete('receipt');
     form.delete('underlyingDocument');
-    const receipt = selectedReceipt('tx-receipt'); if (receipt) form.set('receipt', receipt);
+    (transactionReceiptState.get(submission.form)?.files || []).forEach(({ file }) => form.append('receipt', file));
     const underlying = selectedReceipt('tx-underlying'); if (underlying) form.set('underlyingDocument', underlying);
     const result = await api('/api/transactions', { method: 'POST', body: form, ...financialRequestOptions(submission) });
     saved = true;
+    refreshAfterFinancialSave();
+    if (!submission.form.isConnected) return;
     const replay = result.duplicate ? '<br><small>Permintaan sebelumnya ditemukan; tidak dibuat transaksi ganda.</small>' : '';
-    document.getElementById('tx-result').innerHTML = `<div class="notice success"><strong>${escapeHtml(result.transactionNo)}</strong> tersimpan dengan status <strong>${escapeHtml(result.status)}</strong>.${replay}${result.approvalUrl ? `<br><br><label>Tautan approval</label><div class="copy-row"><input id="approval-url" class="readonly-link" readonly aria-readonly="true" value="${escapeHtml(result.approvalUrl)}"><button id="copy-approval" type="button" class="btn btn-sm">Salin tautan</button></div>` : ''}</div>`;
+    document.getElementById('tx-result').innerHTML = `<div class="notice success"><strong>${escapeHtml(result.transactionNo)}</strong> tersimpan dengan status <strong>${escapeHtml(result.status)}</strong>.${replay}${result.approvalUrl ? `<br><br><label>Tautan approval</label><div class="copy-row"><input id="approval-url" class="readonly-link" readonly aria-readonly="true" value="${escapeHtml(result.approvalUrl)}"><button id="copy-approval" type="button" class="btn btn-sm">Salin tautan</button></div>` : ''}</div>${expenseApprovalDetails(result.expenseApproval)}`;
     if (result.approvalUrl) document.getElementById('copy-approval').addEventListener('click', () => copyText(result.approvalUrl));
-    event.currentTarget.reset();
-    resetReceiptPicker('tx-receipt');
+    submission.form.reset();
+    transactionReceiptState.get(submission.form)?.clear();
     resetReceiptPicker('tx-underlying');
     document.getElementById('tx-date').value = todayInput();
     updateAccountOptions();
-    refreshAfterFinancialSave();
   } catch (error) {
     failure = error;
     toast(financialSubmitError(error), true);
@@ -830,7 +836,7 @@ function bindMobileActivityCards(root = document) {
 function openMobileActivityDetail(row) {
   const canReceipt = has('receipts.view_all') || has('receipts.view_self');
   openModal(`<div class="mobile-activity-detail"><div class="mobile-sheet-handle"></div><span class="muted">${escapeHtml(row.transactionNo || row.referenceNo || '-')}</span><h2>${escapeHtml(typeLabel(row.type || 'TRANSACTION'))}</h2><div class="mobile-detail-grid"><div><small>Tanggal</small><strong>${escapeHtml(row.transactionDate || '-')}</strong></div><div><small>Status</small>${statusHtml(row.status)}</div><div><small>Akun</small><strong>${escapeHtml(row.accountName || '-')}</strong></div><div><small>Nominal</small><strong>${money(row.amount)}</strong></div></div><p><strong>Dibuat oleh</strong><br>${escapeHtml(row.createdByName || '-')}</p><p><strong>Pihak terkait</strong><br>${escapeHtml(row.counterparty || '-')}</p><p><strong>Keterangan</strong><br>${escapeHtml(row.description || '-')}</p><div class="actions">${canReceipt && row.receiptAvailable ? `<button class="btn btn-primary" data-receipt="${escapeHtml(row.transactionId)}">Lihat bukti</button>` : ''}${canReceipt && row.underlyingAvailable ? `<button class="btn btn-ghost" data-underlying="${escapeHtml(row.transactionId)}">Underlying</button>` : ''}${row.approvalId ? `<button class="btn btn-ghost" data-approval-link="${escapeHtml(row.approvalId)}">Salin link approval</button>` : ''}</div></div>`);
-  bindReceiptButtons();
+  bindReceiptButtons(document.getElementById('modal-body'));
   bindApprovalLinkButtons();
 }
 
@@ -1307,7 +1313,7 @@ async function renderApproval() {
   const data = await api('/api/approvals');
   state.approvalCount = data.rows.length; renderNavigation();
   document.getElementById('page').innerHTML = `<div class="page-head"><div><h2>Approval</h2><p>Transaksi, transfer, koreksi, dan UMO yang menunggu keputusan.</p></div></div><div class="card">${approvalTable(data.rows)}</div>`;
-  bindApprovalButtons(); bindApprovalReceiptButtons(); bindApprovalUnderlyingButtons(); bindApprovalLinkButtons();
+  bindApprovalButtons(); bindApprovalReceiptButtons(data.rows); bindApprovalUnderlyingButtons(); bindApprovalLinkButtons();
 }
 
 function approvalCard(row) {
@@ -1319,10 +1325,15 @@ function approvalCard(row) {
 
 function approvalTable(rows) {
   if (!rows.length) return empty('Tidak ada data yang menunggu approval.');
-  return `<div class="table-wrap"><table><thead><tr><th>No./Jenis</th><th>Tanggal</th><th>Pengguna</th><th>Akun/Alur</th><th>Keterangan</th><th>Nominal</th><th>Aksi</th></tr></thead><tbody>${rows.map(row => `<tr><td><strong>${escapeHtml(row.referenceNo || row.transactionNo)}</strong><br><span class="muted">${escapeHtml(row.title || row.entityType)}</span></td><td>${escapeHtml(row.transactionDate)}</td><td>${escapeHtml(row.createdByName)}</td><td>${escapeHtml(row.accountCode || '')} — ${escapeHtml(row.accountName)}${row.coaNumber ? `<br><span class="muted">COA ${escapeHtml(row.coaNumber)} — ${escapeHtml(row.coaName)}</span>` : ''}</td><td>${escapeHtml(row.description)}</td><td class="amount">${money(row.amount)}</td><td><div class="actions"><button class="btn btn-sm" data-approval-link="${escapeHtml(row.approvalId)}">Salin link</button>${row.receiptAvailable ? `<button class="btn btn-sm" data-approval-receipt="${escapeHtml(row.approvalId)}">Bukti</button>` : ''}${row.underlyingAvailable ? `<button class="btn btn-sm" data-approval-underlying="${escapeHtml(row.approvalId)}">Underlying</button>` : ''}${has('approvals.decide') ? `<button class="btn btn-success btn-sm" data-decision="APPROVED" data-approval-id="${escapeHtml(row.approvalId)}">Setujui</button><button class="btn btn-danger btn-sm" data-decision="REJECTED" data-approval-id="${escapeHtml(row.approvalId)}">Tolak</button>` : ''}</div></td></tr>`).join('')}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>No./Jenis</th><th>Tanggal</th><th>Pengguna</th><th>Akun/Alur</th><th>Keterangan</th><th>Nominal</th><th>Aksi</th></tr></thead><tbody>${rows.map(row => `<tr><td><strong>${escapeHtml(row.referenceNo || row.transactionNo)}</strong><br><span class="muted">${escapeHtml(row.title || row.entityType)}</span></td><td>${escapeHtml(row.transactionDate)}</td><td>${escapeHtml(row.createdByName)}</td><td>${escapeHtml(row.accountCode || '')} — ${escapeHtml(row.accountName)}${row.coaNumber ? `<br><span class="muted">COA ${escapeHtml(row.coaNumber)} — ${escapeHtml(row.coaName)}</span>` : ''}</td><td>${escapeHtml(row.description)}${expenseApprovalDetails(row.expenseApproval, true)}</td><td class="amount">${money(row.amount)}</td><td><div class="actions"><button class="btn btn-sm" data-approval-link="${escapeHtml(row.approvalId)}">Salin link</button>${row.receiptAvailable ? `<button class="btn btn-sm" data-approval-receipt="${escapeHtml(row.approvalId)}">Bukti (${row.receipts?.length || 1})</button>` : ''}${row.underlyingAvailable ? `<button class="btn btn-sm" data-approval-underlying="${escapeHtml(row.approvalId)}">Underlying</button>` : ''}${has('approvals.decide') ? `<button class="btn btn-success btn-sm" data-decision="APPROVED" data-approval-id="${escapeHtml(row.approvalId)}">Setujui</button><button class="btn btn-danger btn-sm" data-decision="REJECTED" data-approval-id="${escapeHtml(row.approvalId)}">Tolak</button>` : ''}</div></td></tr>`).join('')}</tbody></table></div>`;
 }
 
-function bindApprovalReceiptButtons() { document.querySelectorAll('[data-approval-receipt]').forEach(button => button.addEventListener('click', () => window.open(`/api/approvals/${encodeURIComponent(button.dataset.approvalReceipt)}/receipt`, '_blank', 'noopener'))); }
+function bindApprovalReceiptButtons(rows) {
+  const approvals = new Map(rows.map(row => [row.approvalId, row]));
+  document.querySelectorAll('[data-approval-receipt]').forEach(button => button.addEventListener('click', () => {
+    openReceiptGallery(approvals.get(button.dataset.approvalReceipt)?.receipts || []);
+  }));
+}
 function bindApprovalUnderlyingButtons() { document.querySelectorAll('[data-approval-underlying]').forEach(button => button.addEventListener('click', () => window.open(`/api/approvals/${encodeURIComponent(button.dataset.approvalUnderlying)}/underlying`, '_blank', 'noopener'))); }
 
 function bindApprovalButtons() {
@@ -1795,9 +1806,43 @@ function transactionTable(rows, withReceipt) {
   return `<div class="table-wrap"><table><thead><tr><th>No.</th><th>Tanggal</th><th>Pengguna</th><th>Jenis</th><th>Akun</th><th>Keterangan</th><th>Status</th><th>Nominal</th>${hasActions ? '<th>Aksi</th>' : ''}</tr></thead><tbody>${rows.map(row => `<tr><td>${escapeHtml(row.transactionNo)}</td><td>${escapeHtml(row.transactionDate)}</td><td>${escapeHtml(row.createdByName)}</td><td>${escapeHtml(typeLabel(row.type))}</td><td>${escapeHtml(row.accountName)}</td><td>${escapeHtml(row.description)}</td><td>${statusHtml(row.status)}</td><td class="amount">${money(row.amount)}</td>${hasActions ? `<td><div class="actions">${canReceipt && row.receiptAvailable ? `<button class="btn btn-sm" data-receipt="${escapeHtml(row.transactionId)}">Bukti</button>` : ''}${canReceipt && row.underlyingAvailable ? `<button class="btn btn-sm" data-underlying="${escapeHtml(row.transactionId)}">Underlying</button>` : ''}${row.approvalId ? `<button class="btn btn-sm" data-approval-link="${escapeHtml(row.approvalId)}">Salin link approval</button>` : ''}</div></td>` : ''}</tr>`).join('')}</tbody></table></div>`;
 }
 
-function bindReceiptButtons() {
-  document.querySelectorAll('[data-receipt]').forEach(button => button.addEventListener('click', () => window.open(`/api/receipts/${encodeURIComponent(button.dataset.receipt)}`, '_blank', 'noopener')));
-  document.querySelectorAll('[data-underlying]').forEach(button => button.addEventListener('click', () => window.open(`/api/underlying-documents/${encodeURIComponent(button.dataset.underlying)}`, '_blank', 'noopener')));
+function bindReceiptButtons(root = document) {
+  root.querySelectorAll('[data-receipt]').forEach(button => button.addEventListener('click', async () => {
+    button.disabled = true;
+    try {
+      const { receipts } = await api(`/api/receipts/${encodeURIComponent(button.dataset.receipt)}/files`);
+      if (button.isConnected) openReceiptGallery(receipts);
+    } catch (error) { toast(error.message, true); } finally { button.disabled = false; }
+  }));
+  root.querySelectorAll('[data-underlying]').forEach(button => button.addEventListener('click', () => window.open(`/api/underlying-documents/${encodeURIComponent(button.dataset.underlying)}`, '_blank', 'noopener')));
+}
+
+function receiptGallery(receipts = []) {
+  if (!receipts.length) return empty('Belum ada bukti transaksi.');
+  return `<div class="receipt-gallery">${receipts.map((file, index) => `<a class="receipt-gallery-item" href="${escapeHtml(file.url)}" target="_blank" rel="noopener noreferrer">
+    ${String(file.mime).startsWith('image/') ? `<img src="${escapeHtml(file.url)}" alt="Foto bukti ${index + 1}" loading="lazy">` : '<span class="receipt-file-icon">PDF</span>'}
+    <span>${escapeHtml(file.name || `Bukti ${index + 1}`)}</span></a>`).join('')}</div>`;
+}
+
+function openReceiptGallery(receipts) {
+  openModal(`<h2>Bukti transaksi</h2><p class="muted">${receipts.length} lampiran. Pilih lampiran untuk membukanya.</p>${receiptGallery(receipts)}`);
+}
+
+function expenseApprovalDetails(context, compact = false) {
+  if (!context?.reasons?.length) return '';
+  const labels = { TRANSACTION_LIMIT: 'Melebihi limit per transaksi', MONTHLY_ACCOUNT_TARGET: 'Melebihi target bulanan akun', UMO_EXTRA: 'Ada tambahan realisasi UMO' };
+  const reasons = context.reasons.map(code => labels[code]).filter(Boolean).join(' • ');
+  const accounts = (context.accounts || []).filter(row => row.overLimit || row.excessAmount > 0);
+  const body = `<p class="muted">Perhitungan saat pengajuan · ${escapeHtml(monthLabel(context.periodMonth))}</p>${accounts.map(row => `
+    <p><strong>${escapeHtml(row.accountCode)} — ${escapeHtml(row.accountName)}</strong></p><dl class="approval-target-detail">
+    <dt>Limit transaksi</dt><dd>${money(row.limitAmount)}</dd>
+    ${row.targetAmount === null ? '' : `<dt>Target akun</dt><dd>${money(row.targetAmount)}</dd><dt>Realisasi approved</dt><dd>${money(row.approvedAmount)}</dd><dt>Pengajuan lain yang pending</dt><dd>${money(row.pendingAmount)}</dd>`}
+    <dt>Nominal pengajuan</dt><dd>${money(row.requestedAmount)}</dd>
+    ${row.targetAmount === null ? '' : `<dt>Proyeksi total</dt><dd>${money(row.projectedAmount)}</dd><dt>Kelebihan target</dt><dd>${money(row.excessAmount)}</dd>`}
+    </dl>`).join('')}`;
+  return compact
+    ? `<details class="approval-target-summary"><summary>${escapeHtml(reasons)}</summary>${body}</details>`
+    : `<div class="notice warn"><strong>${escapeHtml(reasons)}</strong>${body}</div>`;
 }
 
 async function loadPublicConfig() {
@@ -1870,6 +1915,71 @@ function formatMoneyInput(value) {
   return number ? new Intl.NumberFormat('id-ID').format(number) : '';
 }
 
+const transactionReceiptState = new WeakMap();
+let disposeReceiptDraft = () => {};
+
+function disposeTransactionReceiptPreviews() {
+  disposeReceiptDraft();
+  disposeReceiptDraft = () => {};
+}
+
+function transactionReceiptPicker() {
+  const max = state.config.maxTransactionReceipts || 5;
+  return `<div class="field receipt-picker"><strong>Bukti transaksi</strong>
+    <div class="receipt-actions"><button type="button" class="btn btn-sm" id="tx-add-receipt">+ Tambah Bukti Transaksi</button>
+    <button type="button" class="btn btn-sm" id="tx-camera-receipt">Ambil dari kamera</button></div>
+    <input class="visually-hidden" tabindex="-1" id="tx-receipt" type="file" accept="image/jpeg,image/png,image/webp,application/pdf" multiple aria-label="Pilih bukti transaksi">
+    <input class="visually-hidden" tabindex="-1" id="tx-receipt-camera" type="file" accept="image/*" capture="environment" aria-label="Ambil foto bukti">
+    <small class="muted">Maksimal ${max} lampiran, termasuk paling banyak satu PDF. Batas ${state.config.maxUploadMb} MB per file.</small>
+    <div id="tx-receipt-gallery" class="receipt-gallery"></div><small id="tx-receipt-count" class="muted" aria-live="polite"></small></div>`;
+}
+
+function bindTransactionReceiptPicker(form) {
+  const files = [];
+  const max = state.config.maxTransactionReceipts || 5;
+  const find = id => form.querySelector('#' + id);
+  const gallery = find('tx-receipt-gallery');
+  const addButton = find('tx-add-receipt');
+  const cameraButton = find('tx-camera-receipt');
+  const render = () => {
+    gallery.innerHTML = files.map(({ file, url }, index) => `<div class="receipt-gallery-item">
+      ${url ? `<img src="${escapeHtml(url)}" alt="Foto bukti ${index + 1}">` : '<span class="receipt-file-icon">PDF</span>'}
+      <span>${escapeHtml(file.name)}</span><button class="btn btn-sm" type="button" data-remove-receipt="${index}" aria-label="Hapus bukti ${index + 1}">Hapus</button></div>`).join('');
+    find('tx-receipt-count').textContent = files.length ? `${files.length} dari ${max} lampiran` : '';
+    addButton.disabled = cameraButton.disabled = files.length >= max;
+  };
+  const clear = () => {
+    files.splice(0).forEach(({ url }) => { if (url) URL.revokeObjectURL(url); });
+    render();
+  };
+  transactionReceiptState.set(form, { files, clear });
+  disposeReceiptDraft = clear;
+  gallery.addEventListener('click', event => {
+    const button = event.target.closest('[data-remove-receipt]');
+    if (!button || form.dataset.submitting === 'true') return;
+    const [removed] = files.splice(Number(button.dataset.removeReceipt), 1);
+    if (removed?.url) URL.revokeObjectURL(removed.url);
+    delete form.dataset.requestId;
+    render();
+  });
+  for (const [button, input] of [[addButton, find('tx-receipt')], [cameraButton, find('tx-receipt-camera')]]) {
+    button.addEventListener('click', () => input.click());
+    input.addEventListener('change', () => {
+      if (form.dataset.submitting !== 'true') for (const file of input.files) {
+        if (files.length >= max) { toast(`Maksimal ${max} lampiran bukti.`, true); break; }
+        const mime = file.type.toLowerCase();
+        if (!['image/jpeg','image/png','image/webp','application/pdf'].includes(mime)) { toast('Pilih foto JPG, PNG, WEBP, atau PDF.', true); continue; }
+        if (mime === 'application/pdf' && files.some(item => item.file.type === mime)) { toast('Maksimal satu PDF untuk satu transaksi.', true); continue; }
+        if (file.size > Number(state.config.maxUploadMb || 5) * 1024 * 1024) { toast(`Ukuran bukti maksimal ${state.config.maxUploadMb || 5} MB per file.`, true); continue; }
+        files.push({ file, url: mime.startsWith('image/') ? URL.createObjectURL(file) : '' });
+        delete form.dataset.requestId;
+      }
+      input.value = '';
+      render();
+    });
+  }
+}
+
 function receiptPicker(baseId, label, name = 'receipt') {
   const cameraId = `${baseId}-camera`;
   return `<div class="field receipt-picker"><label for="${escapeHtml(baseId)}">${escapeHtml(label)}</label><div class="receipt-actions"><input id="${escapeHtml(baseId)}" name="${escapeHtml(name)}" type="file" accept="image/jpeg,image/png,image/webp,application/pdf" data-receipt-input data-pair="${escapeHtml(cameraId)}"><button class="btn btn-sm" type="button" data-camera-trigger="${escapeHtml(cameraId)}">Ambil dari kamera</button><input id="${escapeHtml(cameraId)}" name="${escapeHtml(name)}" class="visually-hidden" type="file" accept="image/*" capture="environment" data-receipt-input data-pair="${escapeHtml(baseId)}"></div><small id="${escapeHtml(baseId)}-selection" class="muted">Pilih file atau gunakan kamera perangkat.</small></div>`;
@@ -1934,7 +2044,7 @@ function text(id, content) { document.getElementById(id).textContent = content |
 function empty(message) { return `<div class="empty">${escapeHtml(message)}</div>`; }
 function escapeHtml(value) { return String(value == null ? '' : value).replace(/[&<>'"]/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' })[character]); }
 
-function showLogin() { document.getElementById('public-approval-view').classList.add('hidden'); document.getElementById('login-view').classList.remove('hidden'); document.getElementById('app-view').classList.add('hidden'); configureAccessLogin(state.config?.auth || {}); }
+function showLogin() { disposeTransactionReceiptPreviews(); document.getElementById('public-approval-view').classList.add('hidden'); document.getElementById('login-view').classList.remove('hidden'); document.getElementById('app-view').classList.add('hidden'); configureAccessLogin(state.config?.auth || {}); }
 function showApp() { document.getElementById('public-approval-view').classList.add('hidden'); document.getElementById('login-view').classList.add('hidden'); document.getElementById('app-view').classList.remove('hidden'); }
 function showPublicApproval() { document.getElementById('public-approval-view').classList.remove('hidden'); document.getElementById('login-view').classList.add('hidden'); document.getElementById('app-view').classList.add('hidden'); }
 function setLoading(active) { state.loadingCount = Math.max(0, state.loadingCount + (active ? 1 : -1)); document.getElementById('loading').classList.toggle('hidden', state.loadingCount === 0); }

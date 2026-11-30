@@ -2,6 +2,12 @@
 
 Aplikasi kas kecil berbasis web yang dapat dijalankan mandiri pada server Linux menggunakan Docker. Database SQLite, bukti transaksi, dan backup tersimpan di server Anda sendiri.
 
+## Perbaikan versi 1.7.5
+
+- Target bulanan global dan nominal per akun kas berulang sampai diganti. Pengelola dapat memilih periode terbuka atau periode berikutnya sebagai awal perubahan tanpa menimpa periode yang ditutup.
+- Pengeluaran yang melampaui limit transaksi, target akun, atau keduanya menunggu approval. Proyeksi target menghitung pengeluaran approved, pending, dan nominal baru; target global hanya untuk pemantauan.
+- Input Transaksi mendukung hingga lima lampiran melalui tombol Tambah Bukti Transaksi atau kamera. Bukti lama, PDF tunggal, dan tautan bukti pertama tetap didukung.
+
 ## Perbaikan versi 1.7.4
 
 - Menu **Master COA** menambahkan nomor akun dan nama akun akuntansi yang unik.

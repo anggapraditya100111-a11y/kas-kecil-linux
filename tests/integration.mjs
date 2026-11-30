@@ -104,11 +104,11 @@ async function main() {
   await waitForHealth();
 
   const health = await request('/api/health');
-  assert.equal(health.version, '1.7.4');
+  assert.equal(health.version, '1.7.5');
   const shellResponse = await fetch(`${baseUrl}/`);
   assert.equal(shellResponse.headers.get('cache-control'), 'no-store');
   await shellResponse.text();
-  for (const asset of ['/app.js?v=1.7.4', '/styles.css?v=1.7.4']) {
+  for (const asset of ['/app.js?v=1.7.5', '/styles.css?v=1.7.5']) {
     const assetResponse = await fetch(`${baseUrl}${asset}`);
     assert.equal(assetResponse.status, 200);
     assert.equal(assetResponse.headers.get('cache-control'), 'no-cache, must-revalidate');
@@ -288,14 +288,38 @@ async function main() {
   assert.equal(integrationDb.prepare("SELECT COUNT(*) AS total FROM request_idempotency WHERE operation='CREATE_TRANSACTION' AND request_id=?").get(cashInKey).total, 1);
   integrationDb.prepare("DELETE FROM sequences WHERE prefix='KSK'").run();
 
-  const cashOut = new FormData();
-  cashOut.set('type', 'KELUAR'); cashOut.set('transactionDate', today);
-  cashOut.set('accountId', outgoing.accountId); cashOut.set('amount', '1000'); cashOut.set('description', 'Pembelian perlengkapan');
-  cashOut.set('counterparty', 'Toko Contoh');
-  cashOut.set('receipt', new Blob([Buffer.from('%PDF-1.4\n%%EOF')], { type: 'application/pdf' }), 'bukti.pdf');
-  cashOut.set('underlyingDocument', new Blob([Buffer.from('%PDF-1.4\nunderlying\n%%EOF')], { type: 'application/pdf' }), 'surat-permintaan.pdf');
-  const outResult = await request('/api/transactions', { cookie: staffA, method: 'POST', form: cashOut, expected: 201 });
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  function cashOutForm(receiptSuffix = '02') {
+    const cashOut = new FormData();
+    cashOut.set('type', 'KELUAR'); cashOut.set('transactionDate', today);
+    cashOut.set('accountId', outgoing.accountId); cashOut.set('amount', '1000'); cashOut.set('description', 'Pembelian perlengkapan');
+    cashOut.set('counterparty', 'Toko Contoh');
+    cashOut.set('receipt', new Blob([Buffer.from('%PDF-1.4\n%%EOF')], { type: 'application/pdf' }), 'bukti.pdf');
+    cashOut.append('receipt', new Blob([png], { type: 'image/png' }), 'foto-01.png');
+    cashOut.append('receipt', new Blob([png], { type: 'image/png' }), `foto-${receiptSuffix}.png`);
+    cashOut.set('underlyingDocument', new Blob([Buffer.from('%PDF-1.4\nunderlying\n%%EOF')], { type: 'application/pdf' }), 'surat-permintaan.pdf');
+    return cashOut;
+  }
+  const proofKey = { 'Idempotency-Key': 'integration-multi-receipt-01' };
+  const outResult = await request('/api/transactions', { cookie: staffA, method: 'POST', form: cashOutForm(), headers: proofKey, expected: 201 });
   assert.equal(outResult.status, 'PENDING');
+  assert.deepEqual(outResult.expenseApproval.reasons, ['TRANSACTION_LIMIT']);
+  const originalFiles = fs.readdirSync(process.env.UPLOAD_DIR).sort();
+  const outReplay = await request('/api/transactions', { cookie: staffA, method: 'POST', form: cashOutForm(), headers: proofKey });
+  assert.equal(outReplay.transactionId, outResult.transactionId);
+  const changedReplay = cashOutForm('03');
+  await request('/api/transactions', { cookie: staffA, method: 'POST', form: changedReplay, headers: proofKey, expected: 409 });
+  const tooMany = cashOutForm();
+  for (let i = 0; i < 3; i++) tooMany.append('receipt', new Blob([png], { type: 'image/png' }), `extra-${i}.png`);
+  await request('/api/transactions', { cookie: staffA, method: 'POST', form: tooMany, expected: 400 });
+  assert.deepEqual(fs.readdirSync(process.env.UPLOAD_DIR).sort(), originalFiles, 'Upload ulang atau gagal tidak boleh menyisakan file ganda');
+  const receiptsRoute = `/api/receipts/${outResult.transactionId}`;
+  const proofList = await request(`${receiptsRoute}/files`, { cookie: staffA });
+  assert.deepEqual(proofList.receipts.map(item => item.name), ['bukti.pdf', 'foto-01.png', 'foto-02.png']);
+  await assertDownload(proofList.receipts[2].url, staffA, /image\/png/, 60);
+  await request(`${receiptsRoute}/files`, { cookie: staffB, expected: 403 });
+  await request(`${receiptsRoute}/3`, { cookie: staffB, expected: 403 });
+  await request(`${receiptsRoute}/4`, { cookie: staffA, expected: 404 });
   await request(`/api/admin/accounts/${outgoing.accountId}`, { cookie: admin, method: 'DELETE', expected: 409 });
   adminAccounts = await request('/api/admin/accounts', { cookie: admin });
   assert.equal(adminAccounts.accounts.find(account => account.accountId === outgoing.accountId).canDelete, false);
@@ -305,11 +329,15 @@ async function main() {
   const transactionPending = pendingApprovals.rows.find(row => row.entityId === outResult.transactionId);
   assert(transactionPending?.approvalId, 'Pending transaction approval is missing');
   assert.equal(transactionPending.expired, undefined);
+  assert.equal(transactionPending.receipts.length, 3);
+  await assertDownload(transactionPending.receipts[1].url, admin, /image\/png/, 60);
   const persistentLink = await request(`/api/approvals/${transactionPending.approvalId}/link`, { cookie: staffA, method: 'POST' });
   assert.equal(persistentLink.approvalUrl, outResult.approvalUrl);
   const transactionApproval = await approvePublic(outResult.approvalUrl);
   assert.equal(transactionApproval.entityType, 'TRANSACTION');
   await assertDownload(transactionApproval.receiptUrl, null, /application\/pdf/, 10);
+  assert.equal(transactionApproval.receipts.length, 3);
+  await assertDownload(transactionApproval.receipts[2].url, null, /image\/png/, 60);
   assert.match(transactionApproval.underlyingUrl, /\/underlying$/);
   await assertDownload(transactionApproval.underlyingUrl, null, /application\/pdf/, 10);
 
@@ -445,6 +473,8 @@ async function main() {
   assert.equal((await request('/api/mutations', { cookie: staffA })).balance, 6850);
   const correctionRows = await request('/api/corrections', { cookie: staffA });
   assert.equal(correctionRows.rows[0].status, 'APPROVED');
+  const replacementId = integrationDb.prepare('SELECT replacement_transaction_id FROM transaction_corrections WHERE id=?').get(correctionResult.correctionId).replacement_transaction_id;
+  assert.equal((await request(`/api/receipts/${replacementId}/files`, { cookie: staffA })).receipts.length, 3);
 
   const staffDashboard = await request('/api/dashboard', { cookie: staffA });
   assert.equal(staffDashboard.cashBalance, 6850);
@@ -493,6 +523,51 @@ async function main() {
   await request('/api/admin/database/clear', { cookie: spv, method: 'POST', body: { currentPassword: 'Supervisor12345', confirmation: 'HAPUS DATA TRANSAKSI' }, expected: 403 });
   await request('/api/admin/database/clear', { cookie: admin, method: 'POST', body: { currentPassword: 'salah-password', confirmation: 'HAPUS DATA TRANSAKSI' }, expected: 401 });
 
+  const updateTargets = targetAmount => request(`/api/budgets/${currentMonth}`, { cookie: admin, method: 'PUT', body: {
+    totalBudget: 1100, allocationMethod: 'NOMINAL', allocations: [{ accountId: outgoing.accountId, targetAmount }]
+  } });
+  const expense = (amount, description) => {
+    const form = cashOutForm();
+    form.set('amount', String(amount));
+    form.set('description', description);
+    return request('/api/transactions', { cookie: staffA, method: 'POST', form, expected: 201 });
+  };
+  await updateTargets(1250);
+  const boundary = await expense(100, 'Tepat pada target akun, meski global sudah terlampaui');
+  assert.equal(boundary.status, 'APPROVED');
+  await updateTargets(1310);
+  const concurrent = await Promise.all([expense(60, 'Pengeluaran serentak A'), expense(60, 'Pengeluaran serentak B')]);
+  const targetOnly = concurrent.find(row => row.status === 'PENDING');
+  assert.equal(concurrent.filter(row => row.status === 'APPROVED').length, 1);
+  assert.deepEqual(targetOnly.expenseApproval.reasons, ['MONTHLY_ACCOUNT_TARGET']);
+  const both = await expense(501, 'Melampaui limit dan target');
+  assert.deepEqual(both.expenseApproval.reasons, ['TRANSACTION_LIMIT', 'MONTHLY_ACCOUNT_TARGET']);
+  const targetSnapshot = both.expenseApproval.accounts[0];
+  assert.deepEqual([targetSnapshot.targetAmount, targetSnapshot.approvedAmount, targetSnapshot.pendingAmount,
+    targetSnapshot.requestedAmount, targetSnapshot.projectedAmount, targetSnapshot.excessAmount], [1310, 1310, 60, 501, 1871, 561]);
+  await updateTargets(20000);
+  const bothToken = approvalToken(both.approvalUrl);
+  const afterEdit = await request(`/api/public/approvals/${encodeURIComponent(bothToken)}`);
+  assert.deepEqual(afterEdit.expenseApproval.accounts[0], targetSnapshot, 'Rincian approval harus memakai snapshot pengajuan');
+  await request(`/api/public/approvals/${encodeURIComponent(bothToken)}/decision`, {
+    method: 'POST', body: { pin: '87654321', decision: 'REJECTED', note: 'Tes pelepasan komitmen pending' }
+  });
+  const remainingTargets = await request('/api/budgets/current', { cookie: admin });
+  assert.equal(remainingTargets.totals.pendingAmount, 60, 'Pengeluaran yang ditolak tidak dihitung');
+  assert.equal(remainingTargets.allocations.find(row => row.accountId === outgoing.accountId).projectedRemainingAmount, 18630);
+  await updateTargets(1380);
+  const budgetUmo = await request('/api/umo', { cookie: staffA, method: 'POST', expected: 201,
+    body: { advanceDate: today, dueDate: businessDate(3), bearerName: 'Teknisi', advanceAmount: 100, purpose: 'Tes pagu realisasi' } });
+  const budgetUmoForm = new FormData();
+  budgetUmoForm.set('allocations', JSON.stringify([{ accountId: outgoing.accountId, amount: 40, description: 'Realisasi yang melampaui target' }]));
+  budgetUmoForm.set('receipt', new Blob([png], { type: 'image/png' }), 'nota.png');
+  const pendingUmo = await request(`/api/umo/${budgetUmo.umoId}/settlement`, { cookie: staffA, method: 'POST', form: budgetUmoForm });
+  assert.equal(pendingUmo.status, 'SETTLEMENT_PENDING');
+  const budgetUmoToken = approvalToken(pendingUmo.approvalUrl);
+  const budgetUmoDetail = await request(`/api/public/approvals/${encodeURIComponent(budgetUmoToken)}`);
+  assert.deepEqual(budgetUmoDetail.expenseApproval.reasons, ['MONTHLY_ACCOUNT_TARGET']);
+  assert.equal((await request('/api/budgets/current', { cookie: staffA })).totals.pendingAmount, 100);
+
   const fullExportResponse = await fetch(`${baseUrl}/api/admin/full-backup/export`, {
     method: 'POST', headers: { Cookie: admin, 'Content-Type': 'application/json' },
     body: JSON.stringify({ currentPassword: 'Admin12345', backupPassword: 'BackupRahasia123' })
@@ -528,11 +603,11 @@ async function main() {
   assert(auditRows.rows.some(row => row.action === 'CLEAR_DATABASE'));
 
   console.log(JSON.stringify({
-    checks: 'passed', version: '1.7.4', users: 4, publicPinApproval: true, persistentApprovalLink: true,
+    checks: 'passed', version: '1.7.5', users: 4, publicPinApproval: true, persistentApprovalLink: true,
     branding: true, responsiveTheme: true, mutationBalance: true, transferDoubleEntry: true,
     umoNoDoubleCharge: true, umoReceiptPdf: true, correctionReversal: true, accountList: true,
     masterCoa: true, singleCoaPerCashAccount: true, accountSummary: true, accountSummaryExport: true, accountComparison: true, underlyingDocument: true,
-    monthlyBudget: true, monthlyPeriodLock: true, accountDeletionGuard: true, accountEdit: true, accountExcelExport: true,
+    monthlyBudget: true, targetApproval: true, multipleReceipts: true, monthlyPeriodLock: true, accountDeletionGuard: true, accountEdit: true, accountExcelExport: true,
     umoCorrectionAndDeletion: true,
     fullEncryptedBackup: true, protectedDatabaseReset: true, historicalBackup: true
   }, null, 2));

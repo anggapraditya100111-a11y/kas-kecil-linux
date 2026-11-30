@@ -382,6 +382,11 @@ function initDatabase() {
   ensureColumn('transactions', 'source_type', "TEXT NOT NULL DEFAULT 'DIRECT'");
   ensureColumn('transactions', 'source_id', 'TEXT');
   ensureColumn('approval_requests', 'token_ciphertext', 'TEXT');
+  ensureColumn('approval_requests', 'expense_context_json', 'TEXT');
+  ensureColumn('transactions', 'additional_receipts_json', 'TEXT');
+  ensureColumn('operational_advances', 'settlement_date', 'TEXT');
+  ensureColumn('cash_budgets', 'allocation_method', "TEXT NOT NULL DEFAULT 'PERCENTAGE'");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_expense_budget_usage ON transactions(transaction_date, account_id, status) WHERE type='KELUAR' AND status IN ('APPROVED','PENDING');");
   ensureColumn('accounts', 'underlying_required', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('accounts', 'coa_id', 'TEXT REFERENCES chart_of_accounts(id)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_accounts_coa_id ON accounts(coa_id);');

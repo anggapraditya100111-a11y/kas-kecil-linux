@@ -53,7 +53,8 @@ const {
 } = require('./security');
 
 const PORT = Number(process.env.PORT || 8090);
-const APP_VERSION = '1.7.4';
+const APP_VERSION = '1.7.5';
+const MAX_TRANSACTION_RECEIPTS = 5;
 const APPROVAL_NO_EXPIRY = '9999-12-31T23:59:59.999Z';
 const SERVICE_NAME = process.env.SERVICE_NAME || 'kas-kecil';
 const DEFAULT_APP_NAME = process.env.DEFAULT_APP_NAME || 'Aplikasi Kas Kecil';
@@ -152,6 +153,12 @@ function fileFingerprint(file) {
     mime: String(file.mimetype || '').toLowerCase(),
     size: Number(file.size || 0)
   };
+}
+
+async function multiReceiptFingerprint(file) {
+  const hash = crypto.createHash('sha256');
+  for await (const chunk of fs.createReadStream(file.path)) hash.update(chunk);
+  return { ...fileFingerprint(file), sha256: hash.digest('hex') };
 }
 
 const upload = multer({
@@ -401,6 +408,7 @@ function transactionPublic(row) {
     counterparty: row.counterparty || '',
     status: row.status,
     receiptAvailable: Boolean(row.receipt_path),
+    receiptCount: transactionReceipts(row).length,
     receiptMime: row.receipt_mime || '',
     underlyingAvailable: Boolean(row.underlying_path),
     underlyingMime: row.underlying_mime || '',
@@ -477,12 +485,12 @@ function postTransactionLedger(tx, actorId) {
   });
 }
 
-function createApprovalRequest(entityType, entityId) {
+function createApprovalRequest(entityType, entityId, expenseContext = null) {
   const rawToken = randomToken();
-  db.prepare(`INSERT INTO approval_requests(id,entity_type,entity_id,token_hash,token_ciphertext,expires_at,decision,created_at)
-    VALUES(?,?,?,?,?,?,'PENDING',?)`).run(
+  db.prepare(`INSERT INTO approval_requests(id,entity_type,entity_id,token_hash,token_ciphertext,expires_at,decision,created_at,expense_context_json)
+    VALUES(?,?,?,?,?,?,'PENDING',?,?)`).run(
     newId('APR'), entityType, entityId, hashToken('APPROVAL', rawToken), encryptSecret(rawToken),
-    APPROVAL_NO_EXPIRY, nowIso()
+    APPROVAL_NO_EXPIRY, nowIso(), expenseContext ? JSON.stringify(expenseContext) : null
   );
   return rawToken;
 }
@@ -564,8 +572,11 @@ function idempotentEntityResponse(req, entityType, entityId, duplicate = false) 
   if (entityType === 'TRANSACTION') {
     const row = db.prepare('SELECT id,transaction_no,status FROM transactions WHERE id=?').get(entityId);
     if (!row) throw new AppError('Referensi transaksi duplikat tidak ditemukan.', 409);
+    const approval = row.status === 'PENDING'
+      ? db.prepare("SELECT expense_context_json FROM approval_requests WHERE entity_type='TRANSACTION' AND entity_id=? AND decision='PENDING'").get(row.id)
+      : null;
     return { ok: true, transactionId: row.id, transactionNo: row.transaction_no, status: row.status,
-      approvalUrl: pendingApprovalUrl(req, 'TRANSACTION', row.id), duplicate };
+      approvalUrl: pendingApprovalUrl(req, 'TRANSACTION', row.id), expenseApproval: expenseApprovalContext(approval), duplicate };
   }
   if (entityType === 'TRANSFER') {
     const row = db.prepare('SELECT id,transfer_no,status FROM cash_transfers WHERE id=?').get(entityId);
@@ -841,6 +852,7 @@ app.get('/api/bootstrap', authMiddleware, (req, res) => {
     config: {
       ...publicAppConfig(),
       maxUploadMb: Number(getSetting('MAX_UPLOAD_MB', 5)),
+      maxTransactionReceipts: MAX_TRANSACTION_RECEIPTS,
       umoApprovalLimit: Number(getSetting('UMO_APPROVAL_LIMIT', 500000)),
       umoDueDays: Number(getSetting('UMO_DUE_DAYS', 3)),
     timezone: APP_TIMEZONE(),
@@ -875,11 +887,12 @@ app.get('/api/ledger', authMiddleware, (req, res, next) => {
 });
 
 app.post('/api/transactions', authMiddleware, requirePermission('transactions.create'), upload.fields([
-  { name: 'receipt', maxCount: 1 },
+  { name: 'receipt', maxCount: MAX_TRANSACTION_RECEIPTS },
   { name: 'underlyingDocument', maxCount: 1 }
-]), (req, res, next) => {
+]), async (req, res, next) => {
   try {
-    const receiptFile = requestFile(req, 'receipt');
+    const receiptFiles = req.files?.receipt || [];
+    const [receiptFile, ...additionalReceipts] = receiptFiles;
     const underlyingFile = requestFile(req, 'underlyingDocument');
     const typeInput = String(req.body.type || '').toUpperCase();
     const idempotency = idempotencyContext(req, 'CREATE_TRANSACTION', {
@@ -890,7 +903,10 @@ app.post('/api/transactions', authMiddleware, requirePermission('transactions.cr
       description: String(req.body.description || ''),
       counterparty: String(req.body.counterparty || ''),
       receipt: fileFingerprint(receiptFile),
-      underlyingDocument: fileFingerprint(underlyingFile)
+      underlyingDocument: fileFingerprint(underlyingFile),
+      ...(additionalReceipts.length ? {
+        receiptFiles: await Promise.all(receiptFiles.map(multiReceiptFingerprint))
+      } : {})
     });
     const replay = findIdempotentRequest(req.auth.user.id, idempotency);
     if (replay) {
@@ -910,50 +926,95 @@ app.post('/api/transactions', authMiddleware, requirePermission('transactions.cr
     if (typeInput === 'KELUAR' && account.receipt_required && !receiptFile) throw new AppError('Bukti transaksi wajib untuk akun ini.');
     if (typeInput === 'KELUAR' && account.underlying_required && !underlyingFile) throw new AppError('Underlying document wajib untuk akun ini.');
     const maxUploadBytes = Number(getSetting('MAX_UPLOAD_MB', 5)) * 1024 * 1024;
-    if ([receiptFile, underlyingFile].some(file => file && file.size > maxUploadBytes)) {
+    if ([...receiptFiles, underlyingFile].some(file => file && file.size > maxUploadBytes)) {
       throw new AppError('Ukuran lampiran melebihi batas ' + getSetting('MAX_UPLOAD_MB', 5) + ' MB per file.');
     }
+    if (receiptFiles.filter(file => file.mimetype.toLowerCase() === 'application/pdf').length > 1) {
+      throw new AppError('Bukti transaksi dapat berisi beberapa foto dan maksimal satu PDF.');
+    }
 
-    const status = typeInput === 'MASUK' || amount <= Number(account.approval_limit) ? 'APPROVED' : 'PENDING';
     const result = db.transaction(() => {
       const concurrentReplay = findIdempotentRequest(req.auth.user.id, idempotency);
       if (concurrentReplay) return { duplicate: true, entityType: concurrentReplay.entity_type, entityId: concurrentReplay.entity_id };
+      assertOpenTransactionDate(transactionDate, 'Tanggal transaksi');
+      const currentAccount = db.prepare('SELECT * FROM accounts WHERE id=? AND active=1').get(account.id);
+      if (!currentAccount || ![typeInput, 'BOTH'].includes(currentAccount.transaction_scope)) throw new AppError('Akun tidak sesuai dengan jenis transaksi.');
+      if (typeInput === 'KELUAR' && currentAccount.receipt_required && !receiptFile) throw new AppError('Bukti transaksi wajib untuk akun ini.');
+      if (typeInput === 'KELUAR' && currentAccount.underlying_required && !underlyingFile) throw new AppError('Underlying document wajib untuk akun ini.');
+      const expenseApproval = typeInput === 'KELUAR'
+        ? expenseApprovalFor(transactionDate.slice(0, 7), [{ account: currentAccount, amount }]) : null;
+      const status = expenseApproval?.reasons.length ? 'PENDING' : 'APPROVED';
       if (status === 'APPROVED' && typeInput === 'KELUAR' && userBalance(req.auth.user.id) < amount) {
         throw new AppError('Saldo kas tidak mencukupi untuk transaksi ini.');
       }
       const transactionId = newId('TRX');
       const transactionNo = nextDocumentNo('KSK', req.auth.user.id);
       const now = nowIso();
-      db.prepare('INSERT INTO transactions(id,transaction_no,transaction_date,type,account_id,amount,approval_limit_snapshot,description,counterparty,receipt_path,receipt_original_name,receipt_mime,underlying_path,underlying_original_name,underlying_mime,status,created_by,created_at,approved_by,approved_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-        .run(transactionId, transactionNo, transactionDate, typeInput, account.id, amount, Number(account.approval_limit), description,
+      db.prepare('INSERT INTO transactions(id,transaction_no,transaction_date,type,account_id,amount,approval_limit_snapshot,description,counterparty,receipt_path,receipt_original_name,receipt_mime,underlying_path,underlying_original_name,underlying_mime,status,created_by,created_at,approved_by,approved_at,additional_receipts_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        .run(transactionId, transactionNo, transactionDate, typeInput, currentAccount.id, amount, Number(currentAccount.approval_limit), description,
           cleanText(req.body.counterparty, 150), receiptFile ? receiptFile.filename : '', receiptFile ? safeFileName(receiptFile.originalname) : '',
           receiptFile ? receiptFile.mimetype : '', underlyingFile ? underlyingFile.filename : '',
           underlyingFile ? safeFileName(underlyingFile.originalname) : '', underlyingFile ? underlyingFile.mimetype : '',
-          status, req.auth.user.id, now, status === 'APPROVED' ? req.auth.user.id : null, status === 'APPROVED' ? now : null);
-      if (status === 'PENDING') createApprovalRequest('TRANSACTION', transactionId);
+          status, req.auth.user.id, now, status === 'APPROVED' ? req.auth.user.id : null, status === 'APPROVED' ? now : null,
+          additionalReceipts.length ? JSON.stringify(additionalReceipts.map(file => ({
+            path: file.filename, name: safeFileName(file.originalname), mime: file.mimetype.toLowerCase()
+          }))) : null);
+      if (status === 'PENDING') createApprovalRequest('TRANSACTION', transactionId, expenseApproval);
       else postTransactionLedger(db.prepare('SELECT * FROM transactions WHERE id=?').get(transactionId), req.auth.user.id);
       rememberIdempotentRequest(req.auth.user.id, idempotency, 'TRANSACTION', transactionId);
-      audit(req.auth.user.id, 'CREATE', 'TRANSACTION', transactionId, '', { transactionNo, amount, type: typeInput, status }, 'Transaksi dibuat');
+      audit(req.auth.user.id, 'CREATE', 'TRANSACTION', transactionId, '',
+        { transactionNo, amount, type: typeInput, status, receiptCount: receiptFiles.length, approvalReasons: expenseApproval?.reasons || [] }, 'Transaksi dibuat');
       return { duplicate: false, entityType: 'TRANSACTION', entityId: transactionId };
     })();
 
     if (result.duplicate) cleanupRequestUploads(req);
+    else req.transactionUploadsCommitted = true;
     return res.status(result.duplicate ? 200 : 201)
       .json(idempotentEntityResponse(req, result.entityType, result.entityId, result.duplicate));
   } catch (error) { next(error); }
 });
 
-app.get('/api/receipts/:transactionId', authMiddleware, (req, res, next) => {
+function transactionReceipts(row) {
+  if (!row?.receipt_path) return [];
+  const primary = { path: row.receipt_path, name: row.receipt_original_name, mime: row.receipt_mime };
+  const extra = row.additional_receipts_json ? JSON.parse(row.additional_receipts_json) : [];
+  return [primary, ...extra];
+}
+
+function receiptMetadata(receipts, baseUrl) {
+  return receipts.filter(file => file?.path).map((file, index) => ({
+    name: file.name || `Bukti ${index + 1}`,
+    mime: file.mime || 'application/octet-stream',
+    url: index === 0 ? baseUrl : `${baseUrl}/${index + 1}`
+  }));
+}
+
+function storedReceipt(receipts, receiptIndex) {
+  if (receiptIndex === undefined) return receipts[0];
+  if (!/^[1-9]\d*$/.test(receiptIndex)) return null;
+  return receipts[Number(receiptIndex) - 1];
+}
+
+function getAuthorizedTransactionReceipts(req) {
+  const row = db.prepare(`SELECT created_by,receipt_path,receipt_original_name,receipt_mime,additional_receipts_json
+    FROM transactions WHERE id=?`).get(req.params.transactionId);
+  if (!row) throw new AppError('Transaksi tidak ditemukan.', 404);
+  const canView = hasPermission(req, 'receipts.view_all') || (hasPermission(req, 'receipts.view_self') && row.created_by === req.auth.user.id);
+  if (!canView) throw new AppError('Anda tidak memiliki akses ke bukti ini.', 403);
+  return transactionReceipts(row);
+}
+
+app.get('/api/receipts/:transactionId/files', authMiddleware, (req, res, next) => {
   try {
-    const row = db.prepare('SELECT id,created_by,receipt_path,receipt_original_name,receipt_mime FROM transactions WHERE id=?').get(req.params.transactionId);
-    if (!row || !row.receipt_path) throw new AppError('Bukti transaksi tidak ditemukan.', 404);
-    const canView = hasPermission(req, 'receipts.view_all') || (hasPermission(req, 'receipts.view_self') && row.created_by === req.auth.user.id);
-    if (!canView) throw new AppError('Anda tidak memiliki akses ke bukti ini.', 403);
-    const fullPath = path.join(UPLOAD_DIR, path.basename(row.receipt_path));
-    if (!fs.existsSync(fullPath)) throw new AppError('File bukti tidak tersedia di penyimpanan.', 404);
-    res.type(row.receipt_mime || 'application/octet-stream');
-    res.setHeader('Content-Disposition', `inline; filename="${safeFileName(row.receipt_original_name)}"`);
-    res.sendFile(fullPath);
+    const receipts = getAuthorizedTransactionReceipts(req);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.json({ receipts: receiptMetadata(receipts, `/api/receipts/${encodeURIComponent(req.params.transactionId)}`) });
+  } catch (error) { next(error); }
+});
+
+app.get(['/api/receipts/:transactionId', '/api/receipts/:transactionId/:receiptIndex'], authMiddleware, (req, res, next) => {
+  try {
+    sendStoredReceipt(res, storedReceipt(getAuthorizedTransactionReceipts(req), req.params.receiptIndex));
   } catch (error) { next(error); }
 });
 
@@ -977,7 +1038,8 @@ function approvalEntityDetail(approval) {
     entityId: approval.entity_id,
     decision: approval.decision,
     decisionAt: approval.decision_at || '',
-    note: approval.note || ''
+    note: approval.note || '',
+    expenseApproval: expenseApprovalContext(approval)
   };
   if (approval.entity_type === 'TRANSACTION') {
     const row = db.prepare(`SELECT t.*,a.code AS account_code,a.name AS account_name,a.coa_id,c.account_number AS coa_number,c.account_name AS coa_name,
@@ -1014,7 +1076,7 @@ function approvalEntityDetail(approval) {
     if (!row) return null;
     const settlement = approval.entity_type === 'UMO_SETTLEMENT';
     return { ...base, title: settlement ? 'Pertanggungjawaban UMO' : 'Pencairan Uang Muka Operasional (UMO)',
-      referenceNo: row.umo_no, transactionNo: row.umo_no, transactionDate: row.advance_date,
+      referenceNo: row.umo_no, transactionNo: row.umo_no, transactionDate: settlement ? (row.settlement_date || row.advance_date) : row.advance_date,
       createdByName: row.created_by_name, amount: Number(settlement ? row.settled_amount : row.advance_amount),
       accountName: 'Uang Muka Operasional', description: row.purpose, counterparty: row.bearer_name,
       status: row.status, receiptAvailable: Boolean(settlement && row.settlement_receipt_path),
@@ -1025,21 +1087,24 @@ function approvalEntityDetail(approval) {
   return null;
 }
 
-function approvalReceipt(approval) {
+function approvalReceipts(approval) {
   if (approval.entity_type === 'TRANSACTION') {
-    return db.prepare(`SELECT receipt_path AS path,receipt_original_name AS name,receipt_mime AS mime FROM transactions WHERE id=?`).get(approval.entity_id);
+    return transactionReceipts(db.prepare(`SELECT receipt_path,receipt_original_name,receipt_mime,additional_receipts_json
+      FROM transactions WHERE id=?`).get(approval.entity_id));
   }
   if (approval.entity_type === 'CORRECTION') {
-    return db.prepare(`SELECT COALESCE(c.proposed_receipt_path,t.receipt_path) AS path,
-      COALESCE(c.proposed_receipt_name,t.receipt_original_name) AS name,
-      COALESCE(c.proposed_receipt_mime,t.receipt_mime) AS mime
+    const row = db.prepare(`SELECT c.proposed_receipt_path,c.proposed_receipt_name,c.proposed_receipt_mime,
+      t.receipt_path,t.receipt_original_name,t.receipt_mime,t.additional_receipts_json
       FROM transaction_corrections c JOIN transactions t ON t.id=c.original_transaction_id WHERE c.id=?`).get(approval.entity_id);
+    if (row?.proposed_receipt_path) return [{ path: row.proposed_receipt_path, name: row.proposed_receipt_name, mime: row.proposed_receipt_mime }];
+    return transactionReceipts(row);
   }
   if (approval.entity_type === 'UMO_SETTLEMENT') {
-    return db.prepare(`SELECT settlement_receipt_path AS path,settlement_receipt_name AS name,settlement_receipt_mime AS mime
+    const file = db.prepare(`SELECT settlement_receipt_path AS path,settlement_receipt_name AS name,settlement_receipt_mime AS mime
       FROM operational_advances WHERE id=?`).get(approval.entity_id);
+    return file?.path ? [file] : [];
   }
-  return null;
+  return [];
 }
 
 function approvalUnderlying(approval) {
@@ -1105,7 +1170,7 @@ function processApproval(approvalId, approverId, decision, note) {
       else {
         orphanReceipt = umo.settlement_receipt_path || '';
         db.prepare('DELETE FROM umo_allocations WHERE umo_id=? AND transaction_id IS NULL').run(umo.id);
-        db.prepare(`UPDATE operational_advances SET status='OPEN',settlement_note=NULL,settlement_receipt_path=NULL,
+        db.prepare(`UPDATE operational_advances SET status='OPEN',settlement_date=NULL,settlement_note=NULL,settlement_receipt_path=NULL,
           settlement_receipt_name=NULL,settlement_receipt_mime=NULL,settled_amount=0,returned_amount=0,extra_amount=0,rejection_reason=? WHERE id=?`).run(note, umo.id);
       }
       referenceNo = umo.umo_no;
@@ -1139,7 +1204,11 @@ function validateDecision(body) {
 
 function pendingApprovals() {
   return db.prepare("SELECT * FROM approval_requests WHERE decision='PENDING' ORDER BY created_at ASC")
-    .all().map(approvalEntityDetail).filter(Boolean);
+    .all().map(approval => {
+      const detail = approvalEntityDetail(approval);
+      if (!detail) return null;
+      return { ...detail, receipts: receiptMetadata(approvalReceipts(approval), `/api/approvals/${encodeURIComponent(approval.id)}/receipt`) };
+    }).filter(Boolean);
 }
 
 const approvalPinLimiter = rateLimit({
@@ -1163,11 +1232,11 @@ app.post('/api/approvals/:approvalId/link', authMiddleware, (req, res, next) => 
   } catch (error) { next(error); }
 });
 
-app.get('/api/approvals/:approvalId/receipt', authMiddleware, requirePermission('approvals.view'), (req, res, next) => {
+app.get(['/api/approvals/:approvalId/receipt', '/api/approvals/:approvalId/receipt/:receiptIndex'], authMiddleware, requirePermission('approvals.view'), (req, res, next) => {
   try {
     const approval = db.prepare('SELECT * FROM approval_requests WHERE id=?').get(req.params.approvalId);
     if (!approval) throw new AppError('Approval tidak ditemukan.', 404);
-    sendStoredReceipt(res, approvalReceipt(approval));
+    sendStoredReceipt(res, storedReceipt(approvalReceipts(approval), req.params.receiptIndex));
   } catch (error) { next(error); }
 });
 
@@ -1194,19 +1263,21 @@ app.get('/api/public/approvals/:token', (req, res, next) => {
     const detail = approvalEntityDetail(approval);
     if (!detail) throw new AppError('Data approval tidak ditemukan.', 404);
     res.setHeader('Cache-Control', 'no-store');
+    const receipts = receiptMetadata(approvalReceipts(approval), `/api/public/approvals/${encodeURIComponent(req.params.token)}/receipt`);
     res.json({
       ...detail,
-      receiptUrl: detail.receiptAvailable ? `/api/public/approvals/${encodeURIComponent(req.params.token)}/receipt` : '',
+      receipts,
+      receiptUrl: receipts[0]?.url || '',
       underlyingUrl: detail.underlyingAvailable ? `/api/public/approvals/${encodeURIComponent(req.params.token)}/underlying` : ''
     });
   } catch (error) { next(error); }
 });
 
-app.get('/api/public/approvals/:token/receipt', (req, res, next) => {
+app.get(['/api/public/approvals/:token/receipt', '/api/public/approvals/:token/receipt/:receiptIndex'], (req, res, next) => {
   try {
     const approval = db.prepare('SELECT * FROM approval_requests WHERE token_hash=?').get(hashToken('APPROVAL', req.params.token));
     if (!approval) throw new AppError('Tautan approval tidak valid.', 404);
-    sendStoredReceipt(res, approvalReceipt(approval));
+    sendStoredReceipt(res, storedReceipt(approvalReceipts(approval), req.params.receiptIndex));
   } catch (error) { next(error); }
 });
 
@@ -1424,38 +1495,101 @@ app.get('/api/account-comparison', authMiddleware, requirePermission('account_co
 
 // ---------- Pagu kas dan periode bulanan ----------
 
-function budgetData(periodMonth) {
-  monthBounds(periodMonth);
-  const period = db.prepare('SELECT * FROM accounting_periods WHERE period_month=?').get(periodMonth);
-  const budget = db.prepare('SELECT * FROM cash_budgets WHERE period_month=?').get(periodMonth);
-  const bounds = monthBounds(periodMonth);
-  const allocationRows = budget
-    ? db.prepare(`SELECT ba.*,a.code AS account_code,a.name AS account_name,a.active
-        FROM cash_budget_allocations ba JOIN accounts a ON a.id=ba.account_id
-        WHERE ba.budget_id=? ORDER BY a.code`).all(budget.id)
-    : db.prepare("SELECT id AS account_id,code AS account_code,name AS account_name,active,0 AS percentage_bps,0 AS allocated_amount FROM accounts WHERE active=1 AND transaction_scope='KELUAR' ORDER BY code").all();
-  const usage = db.prepare(`SELECT account_id,
-      COALESCE(SUM(CASE WHEN status='APPROVED' THEN amount ELSE 0 END),0) AS used_amount,
-      COALESCE(SUM(CASE WHEN status='PENDING' THEN amount ELSE 0 END),0) AS pending_amount
-    FROM transactions WHERE type='KELUAR' AND transaction_date>=? AND transaction_date<=?
-    GROUP BY account_id`).all(bounds.startDate, bounds.endDate);
-  const usageMap = Object.fromEntries(usage.map(row => [row.account_id, row]));
-  const allocations = allocationRows.map(row => {
-    const item = usageMap[row.account_id] || {};
-    const allocated = Number(row.allocated_amount || 0);
-    const used = Number(item.used_amount || 0);
-    const pending = Number(item.pending_amount || 0);
+function effectiveBudget(periodMonth) {
+  return db.prepare('SELECT * FROM cash_budgets WHERE period_month<=? ORDER BY period_month DESC LIMIT 1').get(periodMonth);
+}
+
+function budgetTargets(budget) {
+  if (!budget) return new Map();
+  return new Map(db.prepare(`SELECT account_id,percentage_bps,allocated_amount FROM cash_budget_allocations WHERE budget_id=?
+    AND (?='NOMINAL' OR percentage_bps>0 OR allocated_amount>0)`).all(budget.id, budget.allocation_method)
+    .map(row => [row.account_id, row]));
+}
+
+function budgetUsage(periodMonth, openMonth) {
+  const { startDate, endDate } = monthBounds(periodMonth);
+  const rows = db.prepare(`SELECT account_id,
+      SUM(CASE WHEN status='APPROVED' THEN amount ELSE 0 END) AS approved,
+      SUM(CASE WHEN status='PENDING' THEN amount ELSE 0 END) AS pending
+    FROM transactions WHERE type='KELUAR' AND status IN ('APPROVED','PENDING') AND transaction_date BETWEEN ? AND ?
+    GROUP BY account_id`).all(startDate, endDate);
+  const usage = new Map(rows.map(row => [row.account_id, { approved: Number(row.approved), pending: Number(row.pending) }]));
+  const settlements = db.prepare(`SELECT ua.account_id,SUM(ua.amount) AS pending FROM umo_allocations ua
+    JOIN operational_advances u ON u.id=ua.umo_id
+    WHERE ua.transaction_id IS NULL AND u.status='SETTLEMENT_PENDING'
+      AND (u.settlement_date BETWEEN ? AND ? OR (u.settlement_date IS NULL AND ?=?))
+    GROUP BY ua.account_id`).all(startDate, endDate, periodMonth, openMonth);
+  for (const row of settlements) {
+    const item = usage.get(row.account_id) || { approved: 0, pending: 0 };
+    item.pending += Number(row.pending);
+    usage.set(row.account_id, item);
+  }
+  return usage;
+}
+
+function expenseApprovalContext(approval) {
+  return approval?.expense_context_json ? JSON.parse(approval.expense_context_json) : null;
+}
+
+function expenseApprovalFor(periodMonth, items, additionalAmount = false) {
+  const targets = budgetTargets(effectiveBudget(periodMonth));
+  const usage = targets.size ? budgetUsage(periodMonth, periodMonth) : new Map();
+  const groups = new Map();
+  for (const { account, amount } of items) {
+    const item = groups.get(account.id) || { account, amount: 0 };
+    item.amount += amount;
+    groups.set(account.id, item);
+  }
+  const accounts = [...groups.values()].map(({ account, amount }) => {
+    const { approved, pending } = usage.get(account.id) || { approved: 0, pending: 0 };
+    const target = targets.get(account.id);
+    const targetAmount = target ? Number(target.allocated_amount) : null;
+    const projectedAmount = approved + pending + amount;
+    const limitAmount = Number(account.approval_limit);
     return {
-      accountId: row.account_id,
-      accountCode: row.account_code,
-      accountName: row.account_name,
+      accountId: account.id, accountCode: account.code, accountName: account.name, limitAmount, targetAmount,
+      approvedAmount: approved, pendingAmount: pending, requestedAmount: amount, projectedAmount,
+      excessAmount: target ? Math.max(0, projectedAmount - targetAmount) : 0,
+      overLimit: amount > limitAmount
+    };
+  });
+  const reasons = [];
+  if (accounts.some(row => row.overLimit)) reasons.push('TRANSACTION_LIMIT');
+  if (accounts.some(row => row.excessAmount > 0)) reasons.push('MONTHLY_ACCOUNT_TARGET');
+  if (additionalAmount) reasons.push('UMO_EXTRA');
+  return { periodMonth, reasons, accounts };
+}
+
+function budgetData(periodMonth, openMonth = getOpenPeriod().period_month) {
+  monthBounds(periodMonth);
+  const period = db.prepare('SELECT status FROM accounting_periods WHERE period_month=?').get(periodMonth);
+  const periodStatus = period?.status || (periodMonth > openMonth ? 'SCHEDULED' : '');
+  const budget = effectiveBudget(periodMonth);
+  const targets = budgetTargets(budget);
+  const usage = budgetUsage(periodMonth, openMonth);
+  const allocations = db.prepare(`SELECT a.id,a.code,a.name,a.active,a.transaction_scope,c.account_number AS coa_number,c.account_name AS coa_name
+    FROM accounts a LEFT JOIN chart_of_accounts c ON c.id=a.coa_id ORDER BY a.code`).all().filter(row =>
+    targets.has(row.id) || usage.has(row.id) || (periodMonth >= openMonth && row.active && ['KELUAR', 'BOTH'].includes(row.transaction_scope))
+  ).map(row => {
+    const target = targets.get(row.id);
+    const allocated = Number(target?.allocated_amount ?? 0);
+    const { approved: used, pending } = usage.get(row.id) || { approved: 0, pending: 0 };
+    const remaining = target ? allocated - used - pending : null;
+    const percentageBps = Number(target?.percentage_bps || 0);
+    return {
+      accountId: row.id, accountCode: row.code, accountName: row.name,
+      coaNumber: row.coa_number || '', coaName: row.coa_name || '',
       active: Boolean(row.active),
-      percentageBps: Number(row.percentage_bps || 0),
-      percentage: Number(row.percentage_bps || 0) / 100,
+      canSetTarget: Boolean(row.active) && ['KELUAR', 'BOTH'].includes(row.transaction_scope),
+      percentageBps, percentage: percentageBps / 100,
+      targetConfigured: Boolean(target),
+      targetAmount: target ? allocated : null,
       allocatedAmount: allocated,
       usedAmount: used,
       pendingAmount: pending,
-      remainingAmount: allocated - used
+      remainingAmount: allocated - used,
+      projectedRemainingAmount: remaining,
+      overTarget: remaining !== null && remaining < 0
     };
   });
   const totals = allocations.reduce((sum, row) => ({
@@ -1466,9 +1600,11 @@ function budgetData(periodMonth) {
   }), { allocatedAmount: 0, usedAmount: 0, pendingAmount: 0, remainingAmount: 0 });
   return {
     periodMonth,
-    periodStatus: period?.status || '',
+    periodStatus,
     totalBudget: Number(budget?.total_budget || 0),
     configured: Boolean(budget),
+    effectiveFrom: budget?.period_month || '',
+    globalRemainingAmount: budget ? Number(budget.total_budget) - totals.usedAmount - totals.pendingAmount : null,
     allocations,
     totals
   };
@@ -1479,16 +1615,24 @@ app.get('/api/budgets/current', authMiddleware, requirePermission('budgets.view'
     const open = getOpenPeriod();
     const requested = String(req.query.periodMonth || open.period_month);
     const periods = db.prepare(`SELECT p.*,
-      (SELECT COUNT(*) FROM cash_budgets b WHERE b.period_month=p.period_month) AS has_budget
+      EXISTS(SELECT 1 FROM cash_budgets b WHERE b.period_month<=p.period_month) AS has_budget
       FROM accounting_periods p ORDER BY p.period_month DESC LIMIT 24`).all().map(row => ({
       periodMonth: row.period_month, status: row.status, openedAt: row.opened_at,
       closedAt: row.closed_at || '', hasBudget: Boolean(row.has_budget)
     }));
+    const canManage = hasPermission(req, 'budgets.manage');
+    if (canManage) {
+      const scheduled = db.prepare('SELECT period_month FROM cash_budgets WHERE period_month>? ORDER BY period_month').all(open.period_month);
+      const months = new Set([nextPeriodMonth(open.period_month), ...scheduled.map(row => row.period_month)]);
+      for (const periodMonth of [...months].sort()) periods.push({
+        periodMonth, status: 'SCHEDULED', hasBudget: Boolean(effectiveBudget(periodMonth))
+      });
+    }
     res.json({
-      ...budgetData(requested),
+      ...budgetData(requested, open.period_month),
       openPeriodMonth: open.period_month,
       currentCalendarMonth: localPeriodMonth(),
-      canManage: hasPermission(req, 'budgets.manage'),
+      canManage,
       canClose: hasPermission(req, 'periods.close'),
       canReopen: hasPermission(req, 'periods.reopen'),
       periods
@@ -1499,44 +1643,72 @@ app.get('/api/budgets/current', authMiddleware, requirePermission('budgets.view'
 app.put('/api/budgets/:periodMonth', authMiddleware, requirePermission('budgets.manage'), (req, res, next) => {
   try {
     const periodMonth = String(req.params.periodMonth);
+    monthBounds(periodMonth);
     const open = getOpenPeriod();
-    if (periodMonth !== open.period_month) throw new AppError('Pagu hanya dapat diubah pada periode yang sedang terbuka.');
+    if (periodMonth < open.period_month || (periodMonth > nextPeriodMonth(open.period_month) &&
+        !db.prepare('SELECT 1 FROM cash_budgets WHERE period_month=?').get(periodMonth))) {
+      throw new AppError('Pagu hanya dapat diubah untuk periode terbuka atau periode berikutnya.');
+    }
     const totalBudget = toAmount(req.body.totalBudget);
     if (totalBudget <= 0) throw new AppError('Total pagu kas harus lebih dari nol.');
-    const input = Array.isArray(req.body.allocations) ? req.body.allocations : [];
-    if (!input.length) throw new AppError('Pembagian pagu per akun wajib diisi.');
+    const input = req.body.allocations;
+    if (!Array.isArray(input)) throw new AppError('Daftar target per akun tidak valid.');
+    const usesNominal = req.body.allocationMethod === 'NOMINAL' || input.some(item => Object.hasOwn(item || {}, 'targetAmount'));
+    if (!usesNominal && !input.length) throw new AppError('Pembagian pagu per akun wajib diisi.');
     const seen = new Set();
     const normalized = input.map(item => {
+      if (!item || typeof item !== 'object') throw new AppError('Data target per akun tidak valid.');
       const accountId = String(item.accountId || '');
       if (seen.has(accountId)) throw new AppError('Akun pada pembagian pagu tidak boleh duplikat.');
       seen.add(accountId);
-      const account = db.prepare("SELECT * FROM accounts WHERE id=? AND active=1 AND transaction_scope='KELUAR'").get(accountId);
+      const account = db.prepare("SELECT * FROM accounts WHERE id=? AND active=1 AND transaction_scope IN ('KELUAR','BOTH')").get(accountId);
+      if (usesNominal) {
+        const allocatedAmount = item.targetAmount;
+        if (!account || !Number.isSafeInteger(allocatedAmount) || allocatedAmount < 0) throw new AppError('Akun atau nominal target tidak valid.');
+        const percentageBps = Math.min(10000, Math.round((allocatedAmount / totalBudget) * 10000));
+        return { account, percentageBps, allocatedAmount };
+      }
       const percentageBps = Number(item.percentageBps);
       if (!account || !Number.isInteger(percentageBps) || percentageBps < 0 || percentageBps > 10000) {
         throw new AppError('Akun atau persentase pembagian pagu tidak valid.');
       }
       return { account, percentageBps, allocatedAmount: Math.floor(totalBudget * percentageBps / 10000) };
     });
-    if (normalized.reduce((sum, item) => sum + item.percentageBps, 0) !== 10000) throw new AppError('Total persentase pembagian pagu wajib tepat 100%.');
-    const roundingDifference = totalBudget - normalized.reduce((sum, item) => sum + item.allocatedAmount, 0);
-    normalized[normalized.length - 1].allocatedAmount += roundingDifference;
+    if (!usesNominal) {
+      if (normalized.reduce((sum, item) => sum + item.percentageBps, 0) !== 10000) throw new AppError('Total persentase pembagian pagu wajib tepat 100%.');
+      const roundingDifference = totalBudget - normalized.reduce((sum, item) => sum + item.allocatedAmount, 0);
+      normalized[normalized.length - 1].allocatedAmount += roundingDifference;
+    }
     const save = db.transaction(() => {
+      if (periodMonth < getOpenPeriod().period_month) throw new AppError('Pagu periode yang sudah ditutup tidak dapat diubah.');
       let budget = db.prepare('SELECT * FROM cash_budgets WHERE period_month=?').get(periodMonth);
+      if (usesNominal) {
+        const ids = new Set(normalized.map(item => item.account.id));
+        const previousTargets = budgetTargets(effectiveBudget(periodMonth));
+        for (const account of db.prepare("SELECT id FROM accounts WHERE active=0 OR transaction_scope='MASUK'").all()) {
+          const target = previousTargets.get(account.id);
+          if (target && !ids.has(account.id)) normalized.push({
+            account, percentageBps: Number(target.percentage_bps), allocatedAmount: Number(target.allocated_amount)
+          });
+        }
+      }
       const now = nowIso();
+      const method = usesNominal ? 'NOMINAL' : 'PERCENTAGE';
       if (!budget) {
         const id = newId('BDG');
-        db.prepare(`INSERT INTO cash_budgets(id,period_month,total_budget,created_by,created_at,updated_by,updated_at)
-          VALUES(?,?,?,?,?,?,?)`).run(id, periodMonth, totalBudget, req.auth.user.id, now, req.auth.user.id, now);
+        db.prepare(`INSERT INTO cash_budgets(id,period_month,total_budget,created_by,created_at,updated_by,updated_at,allocation_method)
+          VALUES(?,?,?,?,?,?,?,?)`).run(id, periodMonth, totalBudget, req.auth.user.id, now, req.auth.user.id, now, method);
         budget = db.prepare('SELECT * FROM cash_budgets WHERE id=?').get(id);
       } else {
-        db.prepare('UPDATE cash_budgets SET total_budget=?,updated_by=?,updated_at=? WHERE id=?')
-          .run(totalBudget, req.auth.user.id, now, budget.id);
+        db.prepare('UPDATE cash_budgets SET total_budget=?,updated_by=?,updated_at=?,allocation_method=? WHERE id=?')
+          .run(totalBudget, req.auth.user.id, now, method, budget.id);
         db.prepare('DELETE FROM cash_budget_allocations WHERE budget_id=?').run(budget.id);
       }
       const insert = db.prepare(`INSERT INTO cash_budget_allocations(budget_id,account_id,percentage_bps,allocated_amount)
         VALUES(?,?,?,?)`);
       normalized.forEach(item => insert.run(budget.id, item.account.id, item.percentageBps, item.allocatedAmount));
-      audit(req.auth.user.id, 'UPSERT', 'CASH_BUDGET', budget.id, '', { periodMonth, totalBudget, allocations: normalized.length }, 'Pagu kas bulanan disimpan');
+      audit(req.auth.user.id, 'UPSERT', 'CASH_BUDGET', budget.id, '', { periodMonth, totalBudget,
+        allocations: normalized.map(item => ({ accountId: item.account.id, targetAmount: item.allocatedAmount })) }, 'Target kas bulanan disimpan');
     });
     save();
     res.json({ ok: true, ...budgetData(periodMonth) });
@@ -1721,21 +1893,23 @@ function finalizeUmoSettlement(umo, actorId) {
   if (!allocations.length) throw new AppError('Rincian realisasi UMO tidak ditemukan.');
   if (Number(umo.extra_amount) > 0 && userBalance(umo.user_id) < Number(umo.extra_amount)) throw new AppError('Saldo staff tidak mencukupi untuk selisih UMO.');
   const now = nowIso();
+  const openBounds = monthBounds(getOpenPeriod().period_month);
+  const settlementDate = umo.settlement_date || (localToday() > openBounds.endDate ? openBounds.endDate : localToday());
   for (const allocation of allocations) {
     const txId = newId('TRX');
     const txNo = nextDocumentNo('KSK', actorId);
     db.prepare(`INSERT INTO transactions(id,transaction_no,transaction_date,type,account_id,amount,approval_limit_snapshot,description,
       counterparty,receipt_path,receipt_original_name,receipt_mime,status,created_by,created_at,approved_by,approved_at,cash_effect,source_type,source_id)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?, 'APPROVED',?,?,?,?,0,'UMO',?)`).run(
-      txId, txNo, localToday(), 'KELUAR', allocation.account_id, allocation.amount, 0, allocation.description,
+      txId, txNo, settlementDate, 'KELUAR', allocation.account_id, allocation.amount, 0, allocation.description,
       umo.bearer_name, umo.settlement_receipt_path || '', umo.settlement_receipt_name || '', umo.settlement_receipt_mime || '',
       umo.user_id, now, actorId, now, umo.id
     );
     db.prepare('UPDATE umo_allocations SET transaction_id=? WHERE id=?').run(txId, allocation.id);
   }
-  if (Number(umo.returned_amount) > 0) postLedger({ userId: umo.user_id, entryDate: localToday(), direction: 'IN', amount: umo.returned_amount,
+  if (Number(umo.returned_amount) > 0) postLedger({ userId: umo.user_id, entryDate: settlementDate, direction: 'IN', amount: umo.returned_amount,
     sourceType: 'UMO_RETURN', sourceId: umo.id, referenceNo: umo.umo_no, description: `Pengembalian sisa ${umo.umo_no}`, createdBy: actorId });
-  if (Number(umo.extra_amount) > 0) postLedger({ userId: umo.user_id, entryDate: localToday(), direction: 'OUT', amount: umo.extra_amount,
+  if (Number(umo.extra_amount) > 0) postLedger({ userId: umo.user_id, entryDate: settlementDate, direction: 'OUT', amount: umo.extra_amount,
     sourceType: 'UMO_EXTRA', sourceId: umo.id, referenceNo: umo.umo_no, description: `Tambahan realisasi ${umo.umo_no}`, createdBy: actorId });
   db.prepare("UPDATE operational_advances SET status='SETTLED',settled_at=?,approved_by=?,approved_at=?,rejection_reason=NULL WHERE id=?")
     .run(now, actorId, now, umo.id);
@@ -1828,7 +2002,7 @@ app.post('/api/umo/:umoId/settlement', authMiddleware, upload.single('receipt'),
       return res.status(200).json(idempotentEntityResponse(req, replay.entity_type, replay.entity_id, true));
     }
 
-    assertOpenTransactionDate(localToday(), 'Tanggal pertanggungjawaban UMO');
+    const settlementDate = assertOpenTransactionDate(localToday(), 'Tanggal pertanggungjawaban UMO');
     const umo = db.prepare('SELECT * FROM operational_advances WHERE id=?').get(req.params.umoId);
     if (!umo || umo.status !== 'OPEN') throw new AppError('UMO tidak tersedia untuk dipertanggungjawabkan.', 404);
     if (umo.user_id !== req.auth.user.id && !hasPermission(req, 'umo.view_all')) throw new AppError('Anda tidak memiliki akses ke UMO ini.', 403);
@@ -1846,21 +2020,22 @@ app.post('/api/umo/:umoId/settlement', authMiddleware, upload.single('receipt'),
     const settledAmount = normalized.reduce((sum, item) => sum + item.amount, 0);
     const returnedAmount = Math.max(0, Number(umo.advance_amount) - settledAmount);
     const extraAmount = Math.max(0, settledAmount - Number(umo.advance_amount));
-    const needsApproval = extraAmount > 0 || normalized.some(item => item.amount > Number(item.account.approval_limit));
-
     const result = db.transaction(() => {
       const concurrentReplay = findIdempotentRequest(req.auth.user.id, idempotency);
       if (concurrentReplay) return { duplicate: true, entityType: concurrentReplay.entity_type, entityId: concurrentReplay.entity_id };
       const currentUmo = db.prepare('SELECT * FROM operational_advances WHERE id=?').get(umo.id);
       if (!currentUmo || currentUmo.status !== 'OPEN') throw new AppError('UMO tidak tersedia untuk dipertanggungjawabkan.', 409);
+      assertOpenTransactionDate(settlementDate, 'Tanggal pertanggungjawaban UMO');
+      const expenseApproval = expenseApprovalFor(settlementDate.slice(0, 7), normalized, extraAmount > 0);
+      const needsApproval = expenseApproval.reasons.length > 0;
       if (extraAmount > 0 && userBalance(umo.user_id) < extraAmount) throw new AppError('Saldo kas tidak mencukupi untuk selisih realisasi UMO.');
       db.prepare('DELETE FROM umo_allocations WHERE umo_id=? AND transaction_id IS NULL').run(umo.id);
       const insert = db.prepare('INSERT INTO umo_allocations(id,umo_id,account_id,amount,description,created_at) VALUES(?,?,?,?,?,?)');
       normalized.forEach(item => insert.run(newId('UAL'), umo.id, item.account.id, item.amount, item.description, nowIso()));
-      db.prepare('UPDATE operational_advances SET status=?,settlement_note=?,settlement_receipt_path=?,settlement_receipt_name=?,settlement_receipt_mime=?,settled_amount=?,returned_amount=?,extra_amount=?,rejection_reason=NULL WHERE id=?')
-        .run(needsApproval ? 'SETTLEMENT_PENDING' : 'OPEN', cleanText(req.body.note, 500), req.file.filename, safeFileName(req.file.originalname),
+      db.prepare('UPDATE operational_advances SET status=?,settlement_date=?,settlement_note=?,settlement_receipt_path=?,settlement_receipt_name=?,settlement_receipt_mime=?,settled_amount=?,returned_amount=?,extra_amount=?,rejection_reason=NULL WHERE id=?')
+        .run(needsApproval ? 'SETTLEMENT_PENDING' : 'OPEN', settlementDate, cleanText(req.body.note, 500), req.file.filename, safeFileName(req.file.originalname),
           req.file.mimetype, settledAmount, returnedAmount, extraAmount, umo.id);
-      if (needsApproval) createApprovalRequest('UMO_SETTLEMENT', umo.id);
+      if (needsApproval) createApprovalRequest('UMO_SETTLEMENT', umo.id, expenseApproval);
       else finalizeUmoSettlement(db.prepare('SELECT * FROM operational_advances WHERE id=?').get(umo.id), req.auth.user.id);
       rememberIdempotentRequest(req.auth.user.id, idempotency, 'UMO_SETTLEMENT', umo.id);
       return { duplicate: false, entityType: 'UMO_SETTLEMENT', entityId: umo.id };
@@ -2065,13 +2240,13 @@ function finalizeCorrection(correction, actorId) {
     const replacementNo = nextDocumentNo('KSK', actorId);
     const now = nowIso();
     db.prepare(`INSERT INTO transactions(id,transaction_no,transaction_date,type,account_id,amount,approval_limit_snapshot,description,counterparty,
-      receipt_path,receipt_original_name,receipt_mime,status,created_by,created_at,approved_by,approved_at,corrected_from_id,cash_effect,source_type,source_id)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?, 'APPROVED',?,?,?,?,?,?, 'CORRECTION',?)`).run(
+      receipt_path,receipt_original_name,receipt_mime,status,created_by,created_at,approved_by,approved_at,corrected_from_id,cash_effect,source_type,source_id,additional_receipts_json)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?, 'APPROVED',?,?,?,?,?,?, 'CORRECTION',?,?)`).run(
       replacementId, replacementNo, correction.proposed_date, correction.proposed_type, correction.proposed_account_id,
       correction.proposed_amount, Number(account.approval_limit), correction.proposed_description, correction.proposed_counterparty || '',
       correction.proposed_receipt_path || original.receipt_path || '', correction.proposed_receipt_name || original.receipt_original_name || '',
       correction.proposed_receipt_mime || original.receipt_mime || '', original.created_by, now, actorId, now, original.id,
-      Number(original.cash_effect), correction.id
+      Number(original.cash_effect), correction.id, correction.proposed_receipt_path ? null : (original.additional_receipts_json || null)
     );
     postTransactionLedger(db.prepare('SELECT * FROM transactions WHERE id=?').get(replacementId), actorId);
   }
@@ -3091,11 +3266,13 @@ app.use('/api', (_req, _res, next) => next(new AppError('Endpoint tidak ditemuka
 app.get(/^(?!\/api).*/, (_req, res) => res.sendFile(path.join(publicDir, 'index.html')));
 
 app.use((error, req, res, _next) => {
-  cleanupRequestUploads(req);
-  const status = Number(error.status || (error.code === 'LIMIT_FILE_SIZE' ? 400 : 500));
+  if (!req.transactionUploadsCommitted) cleanupRequestUploads(req);
+  const status = Number(error.status || (error instanceof multer.MulterError ? 400 : 500));
   const message = error.code === 'LIMIT_FILE_SIZE'
     ? (error.field === 'logo' ? 'Ukuran logo melebihi batas 2 MB.' : `Ukuran bukti melebihi batas ${getSetting('MAX_UPLOAD_MB', 5)} MB.`)
-    : (status >= 500 ? 'Terjadi kesalahan pada server.' : error.message);
+    : (error.code === 'LIMIT_UNEXPECTED_FILE' && error.field === 'receipt' && req.path === '/api/transactions'
+      ? `Maksimal ${MAX_TRANSACTION_RECEIPTS} lampiran bukti per transaksi.`
+      : (status >= 500 ? 'Terjadi kesalahan pada server.' : error.message));
   if (status >= 500) console.error(error);
   res.status(status).json({ error: message });
 });

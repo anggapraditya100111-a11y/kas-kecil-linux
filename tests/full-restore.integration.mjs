@@ -51,7 +51,7 @@ async function jsonRequest(route, cookie, method = 'GET', body) {
     body: body === undefined ? undefined : JSON.stringify(body)
   });
   const payload = await response.json();
-  assert.equal(response.status, method === 'POST' && route === '/api/admin/users' ? 201 : 200, payload.error);
+  assert.equal(response.status, method === 'POST' ? 201 : 200, payload.error);
   return payload;
 }
 
@@ -66,6 +66,16 @@ try {
   await waitForHealth();
   let cookie = await login();
   await jsonRequest('/api/admin/users', cookie, 'POST', { name: 'Pengguna Dipulihkan', username: 'restored.user', password: 'Restore12345', role: 'STAFF' });
+  const { coaId } = await jsonRequest('/api/admin/coa', cookie, 'POST', { accountNumber: '1101', accountName: 'Kas' });
+  const { accountId } = await jsonRequest('/api/admin/accounts', cookie, 'POST', { accountCode: 'MASUK', accountName: 'Isi kas', transactionScope: 'MASUK', coaId });
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+  const transaction = new FormData();
+  for (const [key, value] of Object.entries({ type: 'MASUK', transactionDate: date, accountId, amount: '200', description: 'Tes foto pada backup' })) transaction.set(key, value);
+  for (const name of ['bukti-1.png', 'bukti-2.png']) transaction.append('receipt', new Blob([png], { type: 'image/png' }), name);
+  const submitted = await fetch(`${baseUrl}/api/transactions`, { method: 'POST', headers: { Cookie: cookie }, body: transaction });
+  const saved = await submitted.json();
+  assert.equal(submitted.status, 201, saved.error);
   fs.writeFileSync(path.join(env.UPLOAD_DIR, 'lampiran-dipulihkan.txt'), 'lampiran dari backup');
 
   const exported = await fetch(`${baseUrl}/api/admin/full-backup/export`, {
@@ -100,7 +110,14 @@ try {
   assert.equal(fs.readFileSync(path.join(env.UPLOAD_DIR, 'lampiran-dipulihkan.txt'), 'utf8'), 'lampiran dari backup');
   assert(!fs.existsSync(path.join(env.UPLOAD_DIR, 'lampiran-sementara.txt')));
   assert(fs.readdirSync(env.BACKUP_DIR).some(name => /^kas-kecil-full-before-restore-.*\.kkbackup$/.test(name)));
-  console.log(JSON.stringify({ checks: 'passed', fullRestoreRoundTrip: true, crossVolumeUploads: uploadRuntime !== path.join(runtime, 'uploads') }, null, 2));
+  const { receipts } = await jsonRequest(`/api/receipts/${saved.transactionId}/files`, cookie);
+  assert.deepEqual(receipts.map(proof => proof.name), ['bukti-1.png', 'bukti-2.png']);
+  for (const proof of receipts) {
+    const response = await fetch(`${baseUrl}${proof.url}`, { headers: { Cookie: cookie } });
+    assert.equal(response.status, 200);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), png);
+  }
+  console.log(JSON.stringify({ checks: 'passed', fullRestoreRoundTrip: true, multipleReceiptsRestored: true, crossVolumeUploads: uploadRuntime !== path.join(runtime, 'uploads') }, null, 2));
 } finally {
   await stopServer(child);
   fs.rmSync(runtime, { recursive: true, force: true });
