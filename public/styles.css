@@ -367,3 +367,8 @@ html[data-theme="dark"] .modal-close { background: #24344b; color: var(--text); 
 .delegate-expense-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 12px 0; border-bottom: 1px solid var(--line); }
 .delegate-expense-row > div:first-child { flex: 1 1 185px; min-width: 0; }
 .delegate-expense-row small { display: block; overflow-wrap: anywhere; }
+.assignment-checklist { display: grid; max-height: min(48vh, 380px); overflow-y: auto; margin: 12px 0; border-block: 1px solid var(--line); }
+.assignment-option { display: flex; align-items: center; gap: 12px; padding: 10px 4px; cursor: pointer; overflow-wrap: anywhere; }
+.assignment-option + .assignment-option { border-top: 1px solid var(--line); }
+.assignment-option input { width: 20px; height: 20px; padding: 0; flex: 0 0 20px; accent-color: var(--blue); }
+#budget-mode-form { margin-bottom: 16px; }

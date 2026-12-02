@@ -95,7 +95,28 @@ async function init() {
 
 async function renderPublicApproval() {
   const page = document.getElementById('public-approval-page');
-  const row = await api(`/api/public/approvals/${encodeURIComponent(approvalToken)}`);
+  const url = `/api/public/approvals/${encodeURIComponent(approvalToken)}`;
+  let row;
+  try { row = await api(url); }
+  catch (error) {
+    if (error.status !== 401) {
+      page.innerHTML = `<div class="card"><h2>Detail Approval</h2><p>${escapeHtml(error.message)}</p></div>`;
+      return;
+    }
+    page.innerHTML = `<div class="card approval-pin-card"><h2>Buka Detail Approval</h2>
+      <p>Masukkan PIN Approval SPV yang ditugaskan atau Super User untuk melihat pengajuan dan bukti.</p>
+      <form id="approval-unlock"><div class="field"><label for="unlock-pin">PIN Approval</label>
+      <input id="unlock-pin" type="password" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" required></div>
+      <button class="btn btn-primary" type="submit">Lihat Pengajuan</button></form></div>`;
+    document.getElementById('approval-unlock').addEventListener('submit', async event => {
+      event.preventDefault(); setLoading(true);
+      try {
+        await api(url + '/unlock', { method: 'POST', body: { pin: value('unlock-pin') } });
+        await renderPublicApproval();
+      } catch (unlockError) { toast(unlockError.message, true); } finally { setLoading(false); }
+    });
+    return;
+  }
   const unavailable = row.decision !== 'PENDING';
   const receipt = row.receipts?.length > 1 ? receiptGallery(row.receipts) : row.receiptUrl
     ? (String(row.receiptMime).startsWith('image/')
@@ -692,10 +713,22 @@ function perUserTable(rows) {
   return `<div class="table-wrap"><table><thead><tr><th>Pengguna</th><th>Role</th><th>Saldo Kas</th><th>UMO Terbuka</th><th>Transaksi</th><th>Kas Masuk</th><th>Kas Keluar</th><th>Pending</th></tr></thead><tbody>${rows.map(row => `<tr><td><strong>${escapeHtml(row.name)}</strong><br><span class="muted">${escapeHtml(row.username)}</span></td><td>${escapeHtml(roleLabel(row.role))}</td><td class="amount">${money(row.cashBalance)}</td><td class="amount">${money(row.umoOutstanding)}</td><td>${row.transactionCount}</td><td class="amount">${money(row.totalIn)}</td><td class="amount">${money(row.totalOut)}</td><td>${row.pendingCount}</td></tr>`).join('')}</tbody></table></div>`;
 }
 
-async function renderBudget(periodMonth = '') {
-  const query = periodMonth ? `?periodMonth=${encodeURIComponent(periodMonth)}` : '';
-  const data = await api(`/api/budgets/current${query}`);
-  state.budget = data.periodMonth === data.openPeriodMonth ? data : state.budget;
+async function renderBudget(periodMonth = '', ownerId = '') {
+  const query = new URLSearchParams();
+  if (periodMonth) query.set('periodMonth', periodMonth);
+  if (ownerId) query.set('ownerId', ownerId);
+  const data = await api('/api/budgets/current?' + query);
+  if (state.user.role === 'STAFF' && data.periodMonth === data.openPeriodMonth) state.budget = data;
+  const ownerPicker = ['SUPER_USER','SPV'].includes(state.user.role) ? `<div class="field"><label for="budget-owner">Pemegang kas</label>
+    <select id="budget-owner">${state.user.role === 'SUPER_USER' || !data.ownerOptions.length ? '<option value="">'+(state.user.role === 'SUPER_USER' ? 'Ringkasan / Pagu Gabungan' : 'Belum ada penugasan')+'</option>' : ''}
+    ${data.ownerOptions.map(owner => `<option value="${escapeHtml(owner.userId)}" ${owner.userId === data.ownerId ? 'selected' : ''}>${escapeHtml(owner.name)}</option>`).join('')}</select></div>` : '';
+  const modeSetting = data.modeSetting ? `<form id="budget-mode-form" class="card">
+    <h3>Mode target bulanan</h3><p class="muted">Mode aktif: ${data.modeSetting.current === 'GLOBAL' ? 'Gabungan' : 'Per Pemegang Kas'}. Perubahan mulai ${escapeHtml(monthLabel(data.modeSetting.startsAt))}. EOM selalu terpisah.</p>
+    <div class="field"><label for="budget-mode">Mode periode berikutnya</label>
+    <select id="budget-mode"><option value="GLOBAL" ${data.modeSetting.next === 'GLOBAL' ? 'selected' : ''}>Gabungan</option>
+    <option value="PER_OWNER" ${data.modeSetting.next === 'PER_OWNER' ? 'selected' : ''}>Per Pemegang Kas</option></select></div>
+    <button class="btn btn-primary" type="submit">Simpan Mode</button></form>` : '';
+  const scopeLabel = data.mode === 'GLOBAL' ? 'Target gabungan' : 'Target pemegang kas';
   const editable = data.canManage && ['OPEN', 'SCHEDULED'].includes(data.periodStatus);
   const periodOptions = data.periods.map(period => `<option value="${escapeHtml(period.periodMonth)}" ${period.periodMonth === data.periodMonth ? 'selected' : ''}>${escapeHtml(monthLabel(period.periodMonth))} — ${period.status === 'SCHEDULED' ? 'Periode mendatang' : period.status === 'OPEN' ? 'Terbuka' : 'Ditutup'}</option>`).join('');
   const allocationRows = data.allocations.map(row => `<tr>
@@ -703,21 +736,23 @@ async function renderBudget(periodMonth = '') {
     <td>${row.coaNumber ? `${escapeHtml(row.coaNumber)} — ${escapeHtml(row.coaName)}` : '—'}</td>
     <td>${editable && row.canSetTarget ? `<input class="budget-target" data-budget-account="${escapeHtml(row.accountId)}" type="text" inputmode="numeric" autocomplete="off" placeholder="Belum diatur" aria-label="Target ${escapeHtml(row.accountCode)}" value="${row.targetConfigured ? (formatMoneyInput(row.targetAmount) || '0') : ''}">` : (row.targetConfigured ? money(row.targetAmount) : '—')}</td>
     <td class="amount amount-out">${money(row.usedAmount)}</td><td class="amount">${money(row.pendingAmount)}</td>
-    <td class="amount ${row.overTarget ? 'amount-out' : 'amount-in'}">${row.targetConfigured ? money(row.projectedRemainingAmount) : '—'}${row.overTarget ? '<br>Melampaui target' : ''}</td>
+    <td class="amount ${row.overTarget ? 'amount-out' : 'amount-in'}">${row.projectedRemainingAmount !== null ? money(row.projectedRemainingAmount) : '—'}${row.overTarget ? '<br>Melampaui target' : ''}</td>
   </tr>`).join('');
   document.getElementById('page').innerHTML = `
-    <div class="page-head"><div><h2>Pagu Kas</h2><p>Target global dan per akun berlaku setiap bulan sampai diganti. Jika target akun terlampaui, pengeluaran tetap bisa diajukan dan perlu approval.</p></div>
-      <div class="field"><label for="budget-period">Periode</label><select id="budget-period">${periodOptions}</select></div></div>
+    <div class="page-head"><div><h2>Pagu Kas</h2><p>Target bulanan dan per akun berlaku sampai diubah. Jika target akun terlampaui, pengeluaran tetap bisa diajukan dan perlu approval.</p></div>
+      <div class="actions">${ownerPicker}<div class="field"><label for="budget-period">Periode</label><select id="budget-period">${periodOptions}</select></div></div></div>
+    ${modeSetting}
+    ${data.needsOwner ? `<div class="notice">${data.ownerOptions.length ? 'Pilih pemegang kas untuk melihat pagu dan riwayat periodenya.' : 'Belum ada pemegang kas dalam cakupan tugas Anda.'}</div>` : ''}
     ${data.openPeriodMonth !== data.currentCalendarMonth ? `<div class="notice warn"><strong>Periode terbuka masih ${escapeHtml(monthLabel(data.openPeriodMonth))}.</strong> Transaksi bulan baru terkunci sampai End of Month diselesaikan.</div>` : ''}
     <div class="grid-4 summary-metrics">
-      <div class="card metric"><span>Target global</span><strong>${data.configured ? money(data.totalBudget) : 'Belum diatur'}</strong></div>
+      <div class="card metric"><span>${scopeLabel}</span><strong>${data.configured ? money(data.totalBudget) : 'Belum diatur'}</strong></div>
       <div class="card metric out"><span>Terpakai approved</span><strong>${money(data.totals.usedAmount)}</strong></div>
       <div class="card metric pending"><span>Masih pending</span><strong>${money(data.totals.pendingAmount)}</strong></div>
-      <div class="card metric ${data.globalRemainingAmount < 0 ? 'out' : 'in'}"><span>Sisa global setelah pending</span><strong>${data.configured ? money(data.globalRemainingAmount) : '—'}</strong></div>
+      <div class="card metric ${data.globalRemainingAmount < 0 ? 'out' : 'in'}"><span>Sisa setelah pending</span><strong>${data.globalRemainingAmount !== null ? money(data.globalRemainingAmount) : '—'}</strong></div>
     </div>
     <div class="card"><form id="budget-form">
       ${data.effectiveFrom ? `<p class="muted">Nominal ini berlaku sejak ${escapeHtml(monthLabel(data.effectiveFrom))}.</p>` : ''}
-      ${editable ? `<div class="grid-2"><div class="field"><label for="budget-total">Target global (Rp)</label><input id="budget-total" class="money-input" type="text" inputmode="numeric" value="${formatMoneyInput(data.totalBudget)}" required></div>
+      ${editable ? `<div class="grid-2"><div class="field"><label for="budget-total">${scopeLabel} (Rp)</label><input id="budget-total" class="money-input" type="text" inputmode="numeric" value="${formatMoneyInput(data.totalBudget)}" required></div>
         <div class="notice">Perubahan berlaku mulai ${escapeHtml(monthLabel(data.periodMonth))} sampai ada perubahan lagi. Kosongkan target akun jika tidak ingin memakai pemicu ini. Isi 0 jika setiap pengeluaran pada akun tersebut perlu approval.</div></div>` : ''}
       <div class="table-wrap"><table><thead><tr><th>Kode/Nama Akun</th><th>COA</th><th>Target akun (Rp)</th><th>Approved</th><th>Pending</th><th>Sisa setelah pending</th></tr></thead><tbody>${allocationRows || `<tr><td colspan="6">Belum ada akun Kas Keluar aktif.</td></tr>`}</tbody></table></div>
       ${editable ? '<div class="actions" style="margin-top:14px"><button class="btn btn-primary" type="submit">Simpan Target Bulanan</button></div>' : ''}
@@ -725,19 +760,28 @@ async function renderBudget(periodMonth = '') {
     ${(data.canClose || data.canReopen) ? `<div class="card"><div class="page-head"><div><h3>Periode Bulanan</h3><p>Penutupan periode memindahkan snapshot saldo akhir menjadi saldo awal periode berikutnya.</p></div>
       ${data.canClose && data.periodStatus === 'OPEN' ? '<button id="run-eom" class="btn btn-danger">Jalankan End of Month</button>' : ''}</div>
       ${periodHistoryTable(data.periods.filter(period => period.status !== 'SCHEDULED'), data.canReopen)}</div>` : ''}`;
-  document.getElementById('budget-period').addEventListener('change', event => renderBudget(event.target.value).catch(error => toast(error.message, true)));
+  document.getElementById('budget-period').addEventListener('change', event => renderBudget(event.target.value, data.ownerId).catch(error => toast(error.message, true)));
+  document.getElementById('budget-owner')?.addEventListener('change', event =>
+    renderBudget(data.periodStatus === 'SCHEDULED' ? data.periodMonth : '', event.target.value).catch(error => toast(error.message, true)));
+  document.getElementById('budget-mode-form')?.addEventListener('submit', async event => {
+    event.preventDefault(); setLoading(true);
+    try {
+      await api('/api/admin/budget-mode', { method: 'PUT', body: { mode: value('budget-mode'), startsAt: data.modeSetting.startsAt } });
+      toast('Mode pagu disimpan untuk periode berikutnya.'); await renderBudget(data.periodMonth, data.ownerId);
+    } catch (error) { toast(error.message, true); } finally { setLoading(false); }
+  });
   if (editable) {
-    document.getElementById('budget-form').addEventListener('submit', saveBudget);
+    document.getElementById('budget-form').addEventListener('submit', event => saveBudget(event, data.ownerId));
     document.querySelectorAll('.budget-target').forEach(input => input.addEventListener('input', () => {
       const raw = input.value.replace(/[^\d]/g, '');
       input.value = raw && Number.isSafeInteger(Number(raw)) ? Number(raw).toLocaleString('id-ID') : raw;
     }));
   }
-  document.getElementById('run-eom')?.addEventListener('click', runEndOfMonth);
-  document.querySelectorAll('[data-reopen-period]').forEach(button => button.addEventListener('click', () => reopenPeriod(button.dataset.reopenPeriod)));
+  document.getElementById('run-eom')?.addEventListener('click', () => runEndOfMonth(data.ownerId, data.periodMonth));
+  document.querySelectorAll('[data-reopen-period]').forEach(button => button.addEventListener('click', () => reopenPeriod(button.dataset.reopenPeriod, data.ownerId)));
 }
 
-async function saveBudget(event) {
+async function saveBudget(event, ownerId) {
   event.preventDefault();
   const periodMonth = value('budget-period');
   const allocations = [...document.querySelectorAll('.budget-target')].filter(input => input.value !== '').map(input => ({
@@ -747,21 +791,21 @@ async function saveBudget(event) {
   if (allocations.some(row => !Number.isSafeInteger(row.targetAmount))) return toast('Nominal target akun terlalu besar.', true);
   setLoading(true);
   try {
-    await api(`/api/budgets/${encodeURIComponent(periodMonth)}`, { method: 'PUT', body: { totalBudget: parseMoney(value('budget-total')), allocationMethod: 'NOMINAL', allocations } });
-    toast('Target bulanan berhasil disimpan.'); await bootstrap(); await renderBudget(periodMonth);
+    await api(`/api/budgets/${encodeURIComponent(periodMonth)}`, { method: 'PUT', body: { totalBudget: parseMoney(value('budget-total')), allocationMethod: 'NOMINAL', ownerId, allocations } });
+    toast('Target bulanan berhasil disimpan.'); await bootstrap(); await renderBudget(periodMonth, ownerId);
   } catch (error) { toast(error.message, true); } finally { setLoading(false); }
 }
 
 function periodHistoryTable(periods, canReopen) {
   if (!periods.length) return empty('Belum ada riwayat periode.');
-  return `<div class="table-wrap"><table><thead><tr><th>Periode</th><th>Status</th><th>Pagu</th><th>Dibuka</th><th>Ditutup</th><th>Aksi</th></tr></thead><tbody>${periods.map(period => `<tr><td>${escapeHtml(monthLabel(period.periodMonth))}</td><td>${statusHtml(period.status)}</td><td>${period.hasBudget ? 'Ada' : '-'}</td><td>${escapeHtml(formatDateTime(period.openedAt))}</td><td>${escapeHtml(formatDateTime(period.closedAt))}</td><td>${canReopen && period.status === 'CLOSED' ? `<button class="btn btn-sm" data-reopen-period="${escapeHtml(period.periodMonth)}">Buka kembali</button>` : '-'}</td></tr>`).join('')}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>Periode</th><th>Status</th><th>Pagu</th><th>Saldo awal</th><th>Saldo akhir</th><th>Dibuka</th><th>Ditutup</th><th>Aksi</th></tr></thead><tbody>${periods.map(period => `<tr><td>${escapeHtml(monthLabel(period.periodMonth))}</td><td>${statusHtml(period.status)}</td><td>${period.hasBudget ? 'Ada' : '-'}</td><td>${period.openingBalance == null ? '—' : money(period.openingBalance)}</td><td>${period.closingBalance == null ? '—' : money(period.closingBalance)}</td><td>${escapeHtml(formatDateTime(period.openedAt))}</td><td>${escapeHtml(formatDateTime(period.closedAt))}</td><td>${canReopen && period.status === 'CLOSED' && !period.legacy ? `<button class="btn btn-sm" data-reopen-period="${escapeHtml(period.periodMonth)}">Buka kembali</button>` : '-'}</td></tr>`).join('')}</tbody></table></div>`;
 }
 
-async function runEndOfMonth() {
-  if (!confirm('Tutup periode ini dan buat periode bulan berikutnya? Data periode yang ditutup tidak dapat diubah.')) return;
+async function runEndOfMonth(ownerId, periodMonth) {
+  if (!confirm('Tutup periode pemegang kas ini dan buka bulan berikutnya? Data periode yang ditutup tidak dapat diubah.')) return;
   const note = prompt('Catatan End of Month (opsional):') || '';
   setLoading(true);
-  try { const result = await api('/api/periods/eom', { method: 'POST', body: { note } }); toast(`EOM ${result.closedPeriodMonth} selesai.`); await bootstrap(); await renderBudget(); }
+  try { const result = await api('/api/periods/eom', { method: 'POST', body: { note, ownerId, periodMonth } }); toast(`EOM ${result.closedPeriodMonth} selesai.`); await bootstrap(); await renderBudget('', ownerId); }
   catch (error) { toast(error.message, true); } finally { setLoading(false); }
 }
 
@@ -775,7 +819,7 @@ function adminVerificationPayload(id) {
   return { [isAccessUser() ? 'approvalPin' : 'currentPassword']: document.getElementById(id).value };
 }
 
-function reopenPeriod(periodMonth) {
+function reopenPeriod(periodMonth, ownerId) {
   openModal(`<h2>Buka kembali periode ${escapeHtml(periodMonth)}</h2><form id="period-reopen-form">
     ${adminVerificationField('period-reopen-secret')}
     <div class="field"><label for="period-reopen-reason">Alasan membuka kembali periode</label><textarea id="period-reopen-reason" maxlength="500" required></textarea></div>
@@ -784,8 +828,8 @@ function reopenPeriod(periodMonth) {
     event.preventDefault(); setLoading(true);
     try {
       await api(`/api/periods/${encodeURIComponent(periodMonth)}/reopen`, { method: 'POST',
-        body: { ...adminVerificationPayload('period-reopen-secret'), reason: value('period-reopen-reason') } });
-      closeModal(); toast(`Periode ${periodMonth} dibuka kembali.`); await bootstrap(); await renderBudget(periodMonth);
+        body: { ...adminVerificationPayload('period-reopen-secret'), ownerId, reason: value('period-reopen-reason') } });
+      closeModal(); toast(`Periode ${periodMonth} dibuka kembali.`); await bootstrap(); await renderBudget(periodMonth, ownerId);
     } catch (error) { toast(error.message, true); } finally { setLoading(false); }
   });
 }
@@ -837,7 +881,7 @@ function updateTransactionAccountInfo() {
   if (!account) { target.textContent = ''; return; }
   const budget = state.budget?.allocations?.find(item => item.accountId === account.accountId);
   const requirements = [account.receiptRequired ? 'bukti wajib' : 'bukti opsional', account.underlyingRequired ? 'underlying document wajib' : 'underlying document opsional'];
-  target.textContent = `${requirements.join(' • ')}${budget?.targetConfigured ? ` • sisa target setelah pending ${money(budget.projectedRemainingAmount)}` : ''}`;
+  target.textContent = `${requirements.join(' • ')}${budget?.targetConfigured && budget.projectedRemainingAmount !== null ? ` • sisa target setelah pending ${money(budget.projectedRemainingAmount)}` : ''}`;
 }
 
 async function submitTransaction(event) {
@@ -1418,6 +1462,7 @@ async function renderUsers() {
     <div class="section-grid"><div class="card">${accessEnabled ? `<h3>AXINDO Access</h3><div class="notice"><strong>Penautan data lama:</strong> isi email AXINDO ID pada pengguna lokal lama. Saat login AXINDO ID pertama, akun akan ditautkan ke user yang sama sehingga riwayat transaksi tidak berpindah.</div>` : `<h3>Tambah pengguna</h3><form id="user-form"><div class="field"><label>Nama</label><input id="new-name" required></div><div class="field"><label>Username</label><input id="new-username" required></div><div class="field"><label>Email AXINDO ID</label><input id="new-email" type="email" placeholder="nama@axindo-network.id"></div><div class="field"><label>Password awal</label><input id="new-password" type="password" minlength="8" required></div><div class="field"><label>Role dasar</label><select id="new-role"><option value="STAFF">Staff</option><option value="SPV">Supervisor</option><option value="SUPER_USER">Super User</option></select></div><button class="btn btn-primary" type="submit">Simpan pengguna</button></form>`}</div>
     <div class="card"><h3>Daftar pengguna</h3>${userTable(data.users)}</div></div>`;
   document.getElementById('user-form')?.addEventListener('submit', createUser);
+  document.querySelectorAll('[data-user-assignment]').forEach(button => button.addEventListener('click', () => openSupervisorChecklist(data, button.dataset.userAssignment)));
   document.querySelectorAll('[data-user-role]').forEach(select => select.addEventListener('change', () => updateUser(select.dataset.userRole, { role: select.value })));
   document.querySelectorAll('[data-user-active]').forEach(button => button.addEventListener('click', () => updateUser(button.dataset.userActive, { active: button.dataset.nextActive === 'true' })));
   document.querySelectorAll('[data-user-password]').forEach(button => button.addEventListener('click', () => {
@@ -1437,10 +1482,34 @@ async function renderUsers() {
   }));
 }
 
+function openSupervisorChecklist(data, supervisorId) {
+  const supervisor = data.users.find(user => user.userId === supervisorId);
+  const owners = data.users.filter(user => user.role === 'STAFF');
+  const assigned = new Map(data.assignments.map(row => [row.ownerId, row.supervisorId]));
+  openModal(`<h2>Pemegang kas — ${escapeHtml(supervisor.name)}</h2>
+    <p class="muted">Checklist ini mengatur data dan antrean approval yang boleh diakses SPV.</p>
+    <form id="supervisor-checklist"><div class="assignment-checklist">${owners.map(owner => {
+      const current = data.users.find(user => user.userId === assigned.get(owner.userId));
+      return `<label class="assignment-option"><input type="checkbox" name="cashOwner" value="${escapeHtml(owner.userId)}" ${current?.userId === supervisorId ? 'checked' : ''}>
+        <span><strong>${escapeHtml(owner.name)}</strong><br><small class="muted">${current && current.userId !== supervisorId ? 'SPV: ' + escapeHtml(current.name) : escapeHtml(owner.username)}${owner.active ? '' : ' · Nonaktif'}</small></span></label>`;
+    }).join('') || '<p class="muted">Belum ada staf pemegang kas.</p>'}</div><button class="btn btn-primary" type="submit">Simpan Penugasan</button></form>`);
+  document.getElementById('supervisor-checklist').addEventListener('submit', async event => {
+    event.preventDefault();
+    const ownerIds = [...new FormData(event.currentTarget).getAll('cashOwner')];
+    const moved = owners.filter(owner => ownerIds.includes(owner.userId) && assigned.has(owner.userId) && assigned.get(owner.userId) !== supervisorId);
+    if (moved.length && !confirm('Pindahkan penugasan dan antrean approval ' + moved.map(owner => owner.name).join(', ') + ' ke ' + supervisor.name + '?')) return;
+    setLoading(true);
+    try {
+      await api('/api/admin/users/' + encodeURIComponent(supervisorId) + '/cash-owners', { method: 'PUT', body: { ownerIds } });
+      closeModal(); toast('Penugasan SPV disimpan.'); await renderUsers();
+    } catch (error) { toast(error.message, true); } finally { setLoading(false); }
+  });
+}
+
 function userTable(users) {
   return `<div class="table-wrap"><table><thead><tr><th>Nama</th><th>Username / Email</th><th>Sumber</th><th>Role</th><th>PIN Approval</th><th>Status</th><th>Aksi</th></tr></thead><tbody>${users.map(user => {
     const managed = user.authSource === 'ACCESS';
-    return `<tr><td><strong>${escapeHtml(user.name)}</strong></td><td>${escapeHtml(user.username)}<br><span class="muted">${escapeHtml(user.email || 'Email belum diisi')}</span></td><td>${managed ? 'AXINDO ID' : 'Lokal'}</td><td><select data-user-role="${escapeHtml(user.userId)}" ${managed ? 'disabled title="Role dikelola melalui AXINDO Access"' : ''}><option value="STAFF" ${user.role === 'STAFF' ? 'selected' : ''}>Staff</option><option value="SPV" ${user.role === 'SPV' ? 'selected' : ''}>Supervisor</option><option value="SUPER_USER" ${user.role === 'SUPER_USER' ? 'selected' : ''}>Super User</option></select></td><td>${(user.permissions || []).includes('approvals.decide') ? `<button class="btn btn-sm" data-user-pin="${escapeHtml(user.userId)}" data-user-role-for-pin="${escapeHtml(user.role)}">${user.hasApprovalPin ? 'Reset PIN' : 'Buat PIN'}</button>` : '-'}</td><td>${statusHtml(user.active ? 'ACTIVE' : 'INACTIVE')}</td><td><div class="actions">${managed ? '' : `<button class="btn btn-sm" data-user-email="${escapeHtml(user.userId)}" data-current-email="${escapeHtml(user.email || '')}">Atur email AXINDO ID</button><button class="btn btn-sm" data-user-password="${escapeHtml(user.userId)}">Reset password</button>`}<button class="btn btn-sm" data-user-active="${escapeHtml(user.userId)}" data-next-active="${!user.active}" ${user.userId === state.user.userId ? 'disabled' : ''}>${user.active ? 'Nonaktifkan' : 'Aktifkan'}</button></div></td></tr>`;
+    return `<tr><td><strong>${escapeHtml(user.name)}</strong></td><td>${escapeHtml(user.username)}<br><span class="muted">${escapeHtml(user.email || 'Email belum diisi')}</span></td><td>${managed ? 'AXINDO ID' : 'Lokal'}</td><td><select data-user-role="${escapeHtml(user.userId)}" ${managed ? 'disabled title="Role dikelola melalui AXINDO Access"' : ''}><option value="STAFF" ${user.role === 'STAFF' ? 'selected' : ''}>Staff</option><option value="SPV" ${user.role === 'SPV' ? 'selected' : ''}>Supervisor</option><option value="SUPER_USER" ${user.role === 'SUPER_USER' ? 'selected' : ''}>Super User</option></select></td><td>${(user.permissions || []).includes('approvals.decide') ? `<button class="btn btn-sm" data-user-pin="${escapeHtml(user.userId)}" data-user-role-for-pin="${escapeHtml(user.role)}">${user.hasApprovalPin ? 'Reset PIN' : 'Buat PIN'}</button>` : '-'}</td><td>${statusHtml(user.active ? 'ACTIVE' : 'INACTIVE')}</td><td><div class="actions">${managed ? '' : `<button class="btn btn-sm" data-user-email="${escapeHtml(user.userId)}" data-current-email="${escapeHtml(user.email || '')}">Atur email AXINDO ID</button><button class="btn btn-sm" data-user-password="${escapeHtml(user.userId)}">Reset password</button>`}${state.user.role === 'SUPER_USER' && user.role === 'SPV' && user.active ? `<button class="btn btn-sm" data-user-assignment="${escapeHtml(user.userId)}">Pemegang Kas</button>` : ''}<button class="btn btn-sm" data-user-active="${escapeHtml(user.userId)}" data-next-active="${!user.active}" ${user.userId === state.user.userId ? 'disabled' : ''}>${user.active ? 'Nonaktifkan' : 'Aktifkan'}</button></div></td></tr>`;
   }).join('')}</tbody></table></div>`;
 }
 
@@ -1924,9 +1993,9 @@ function expenseApprovalDetails(context, compact = false) {
   const body = `<p class="muted">Perhitungan saat pengajuan · ${escapeHtml(monthLabel(context.periodMonth))}</p>${accounts.map(row => `
     <p><strong>${escapeHtml(row.accountCode)} — ${escapeHtml(row.accountName)}</strong></p><dl class="approval-target-detail">
     <dt>Limit transaksi</dt><dd>${money(row.limitAmount)}</dd>
-    ${row.targetAmount === null ? '' : `<dt>Target akun</dt><dd>${money(row.targetAmount)}</dd><dt>Realisasi approved</dt><dd>${money(row.approvedAmount)}</dd><dt>Pengajuan lain yang pending</dt><dd>${money(row.pendingAmount)}</dd>`}
+    ${row.targetAmount === null || row.projectedAmount === null ? '' : `<dt>Target akun</dt><dd>${money(row.targetAmount)}</dd><dt>Realisasi approved</dt><dd>${money(row.approvedAmount)}</dd><dt>Pengajuan lain yang pending</dt><dd>${money(row.pendingAmount)}</dd>`}
     <dt>Nominal pengajuan</dt><dd>${money(row.requestedAmount)}</dd>
-    ${row.targetAmount === null ? '' : `<dt>Proyeksi total</dt><dd>${money(row.projectedAmount)}</dd><dt>Kelebihan target</dt><dd>${money(row.excessAmount)}</dd>`}
+    ${row.targetAmount === null || row.projectedAmount === null ? '' : `<dt>Proyeksi total</dt><dd>${money(row.projectedAmount)}</dd><dt>Kelebihan target</dt><dd>${money(row.excessAmount)}</dd>`}
     </dl>`).join('')}`;
   return compact
     ? `<details class="approval-target-summary"><summary>${escapeHtml(reasons)}</summary>${body}</details>`

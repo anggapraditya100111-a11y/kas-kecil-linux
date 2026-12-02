@@ -395,6 +395,59 @@ function initDatabase() {
       FOREIGN KEY(budget_id) REFERENCES cash_budgets(id) ON DELETE CASCADE,
       FOREIGN KEY(account_id) REFERENCES accounts(id)
     );
+
+    CREATE TABLE IF NOT EXISTS supervisor_cash_owners (
+      owner_id TEXT PRIMARY KEY REFERENCES users(id),
+      supervisor_id TEXT NOT NULL REFERENCES users(id),
+      assigned_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_supervisor_cash_owners ON supervisor_cash_owners(supervisor_id);
+
+    CREATE TABLE IF NOT EXISTS owner_accounting_periods (
+      owner_id TEXT NOT NULL REFERENCES users(id),
+      period_month TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('OPEN','CLOSED')),
+      opening_balance INTEGER NOT NULL,
+      closing_balance INTEGER,
+      opened_at TEXT NOT NULL,
+      opened_by TEXT NOT NULL,
+      closed_at TEXT,
+      closed_by TEXT,
+      close_note TEXT,
+      reopened_at TEXT,
+      reopened_by TEXT,
+      reopen_reason TEXT,
+      PRIMARY KEY(owner_id,period_month)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_owner_one_open_period ON owner_accounting_periods(owner_id) WHERE status='OPEN';
+
+    CREATE TABLE IF NOT EXISTS cash_budget_modes (
+      period_month TEXT PRIMARY KEY,
+      mode TEXT NOT NULL CHECK(mode IN ('GLOBAL','PER_OWNER')),
+      updated_by TEXT NOT NULL REFERENCES users(id),
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS owner_cash_budgets (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL REFERENCES users(id),
+      period_month TEXT NOT NULL,
+      total_budget INTEGER NOT NULL CHECK(total_budget >= 0),
+      created_by TEXT NOT NULL REFERENCES users(id),
+      created_at TEXT NOT NULL,
+      updated_by TEXT NOT NULL REFERENCES users(id),
+      updated_at TEXT NOT NULL,
+      allocation_method TEXT NOT NULL,
+      UNIQUE(owner_id,period_month)
+    );
+
+    CREATE TABLE IF NOT EXISTS owner_cash_budget_allocations (
+      budget_id TEXT NOT NULL REFERENCES owner_cash_budgets(id) ON DELETE CASCADE,
+      account_id TEXT NOT NULL REFERENCES accounts(id),
+      percentage_bps INTEGER NOT NULL CHECK(percentage_bps BETWEEN 0 AND 10000),
+      allocated_amount INTEGER NOT NULL CHECK(allocated_amount >= 0),
+      PRIMARY KEY(budget_id,account_id)
+    );
   `);
 
   rebuildLegacyTransactionsIfNeeded();
@@ -524,6 +577,32 @@ function ensureAccountingPeriod(actorId = 'SYSTEM') {
   const seed = db.transaction(() => users.forEach(user => insert.run(periodId, user.id, Number(balance.get(user.id, firstDate).total || 0))));
   seed();
   return db.prepare('SELECT * FROM accounting_periods WHERE id=?').get(periodId);
+}
+
+function ownerBalanceBefore(ownerId, firstDate) {
+  return Number(db.prepare(`SELECT COALESCE(SUM(CASE WHEN direction='IN' THEN amount ELSE -amount END),0) AS total
+    FROM ledger_entries WHERE user_id=? AND entry_date<?`).get(ownerId, firstDate).total);
+}
+
+function openOwnerPeriod(ownerId) {
+  if (!ownerId) return ensureAccountingPeriod();
+  const existing = db.prepare("SELECT * FROM owner_accounting_periods WHERE owner_id=? AND status='OPEN'").get(ownerId);
+  if (existing) return existing;
+  const anchor = ensureAccountingPeriod();
+  const user = db.prepare('SELECT created_at FROM users WHERE id=?').get(ownerId);
+  if (!user) throw Object.assign(new Error('Pemegang kas tidak ditemukan.'), { status: 404 });
+  const hasActivity = db.prepare(`SELECT EXISTS(SELECT 1 FROM transactions WHERE created_by=?) OR
+    EXISTS(SELECT 1 FROM ledger_entries WHERE user_id=?) OR
+    EXISTS(SELECT 1 FROM operational_advances WHERE user_id=?) OR
+    EXISTS(SELECT 1 FROM cash_transfers WHERE sender_user_id=? OR recipient_user_id=?) OR
+    EXISTS(SELECT 1 FROM period_balances WHERE user_id=? AND period_id<>?) AS yes`)
+    .get(ownerId, ownerId, ownerId, ownerId, ownerId, ownerId, anchor.id).yes;
+  const createdMonth = localPeriodMonth(new Date(user.created_at));
+  const periodMonth = hasActivity || createdMonth <= anchor.period_month ? anchor.period_month : createdMonth;
+  db.prepare(`INSERT OR IGNORE INTO owner_accounting_periods(owner_id,period_month,status,opening_balance,opened_at,opened_by)
+    VALUES(?,?,'OPEN',?,?,?)`).run(ownerId, periodMonth, ownerBalanceBefore(ownerId, `${periodMonth}-01`),
+      periodMonth === anchor.period_month ? anchor.opened_at : nowIso(), periodMonth === anchor.period_month ? anchor.opened_by : 'SYSTEM');
+  return db.prepare("SELECT * FROM owner_accounting_periods WHERE owner_id=? AND status='OPEN'").get(ownerId);
 }
 
 function rebuildLegacyTransactionsIfNeeded() {
@@ -781,5 +860,7 @@ module.exports = {
   backupDatabase,
   listDatabaseBackups,
   ensureAccountingPeriod,
+  openOwnerPeriod,
+  ownerBalanceBefore,
   localPeriodMonth
 };

@@ -81,14 +81,23 @@ function approvalToken(url) {
 
 async function approvePublic(url, pin = '87654321', note = 'Disetujui melalui PIN') {
   const token = approvalToken(url);
-  const detail = await request(`/api/public/approvals/${encodeURIComponent(token)}`);
+  const preview = await openApprovalPreview(token, pin);
+  const detail = await request(`/api/public/approvals/${encodeURIComponent(token)}`, { cookie: preview });
   assert.equal(detail.decision, 'PENDING');
   const result = await request(`/api/public/approvals/${encodeURIComponent(token)}/decision`, {
     method: 'POST', body: { pin, decision: 'APPROVED', note }
   });
   assert.equal(result.decision, 'APPROVED');
   assert.equal(result.approvedByName, 'Supervisor Kas');
-  return detail;
+  return { ...detail, preview };
+}
+
+async function openApprovalPreview(token, pin = '87654321') {
+  const response = await fetch(`${baseUrl}/api/public/approvals/${encodeURIComponent(token)}/unlock`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin })
+  });
+  assert.equal(response.status, 200, await response.text());
+  return response.headers.get('set-cookie').split(';')[0];
 }
 
 async function waitForHealth() {
@@ -104,11 +113,11 @@ async function main() {
   await waitForHealth();
 
   const health = await request('/api/health');
-  assert.equal(health.version, '1.8.1');
+  assert.equal(health.version, '1.9.0');
   const shellResponse = await fetch(`${baseUrl}/`);
   assert.equal(shellResponse.headers.get('cache-control'), 'no-store');
   await shellResponse.text();
-  for (const asset of ['/app.js?v=1.8.1', '/styles.css?v=1.8.1']) {
+  for (const asset of ['/app.js?v=1.9.0', '/styles.css?v=1.9.0']) {
     const assetResponse = await fetch(`${baseUrl}${asset}`);
     assert.equal(assetResponse.status, 200);
     assert.equal(assetResponse.headers.get('cache-control'), 'no-cache, must-revalidate');
@@ -225,6 +234,7 @@ async function main() {
   await request(`/api/admin/users/${spvResult.userId}/approval-pin`, {
     cookie: admin, method: 'PUT', body: { pin: '87654321' }
   });
+  await request(`/api/admin/users/${spvResult.userId}/cash-owners`, { cookie: admin, method: 'PUT', body: { ownerIds: [staffAResult.userId, staffBResult.userId] } });
 
   const access = await request('/api/admin/access', { cookie: admin });
   const staffAccess = access.users.find(user => user.userId === staffAResult.userId);
@@ -335,11 +345,11 @@ async function main() {
   assert.equal(persistentLink.approvalUrl, outResult.approvalUrl);
   const transactionApproval = await approvePublic(outResult.approvalUrl);
   assert.equal(transactionApproval.entityType, 'TRANSACTION');
-  await assertDownload(transactionApproval.receiptUrl, null, /application\/pdf/, 10);
+  await assertDownload(transactionApproval.receiptUrl, transactionApproval.preview, /application\/pdf/, 10);
   assert.equal(transactionApproval.receipts.length, 3);
-  await assertDownload(transactionApproval.receipts[2].url, null, /image\/png/, 60);
+  await assertDownload(transactionApproval.receipts[2].url, transactionApproval.preview, /image\/png/, 60);
   assert.match(transactionApproval.underlyingUrl, /\/underlying$/);
-  await assertDownload(transactionApproval.underlyingUrl, null, /application\/pdf/, 10);
+  await assertDownload(transactionApproval.underlyingUrl, transactionApproval.preview, /application\/pdf/, 10);
 
   let mutationsA = await request('/api/mutations', { cookie: staffA });
   assert.equal(mutationsA.balance, 9000);
@@ -504,8 +514,9 @@ async function main() {
   assert.equal(adminComparison.rows.find(row => row.accountId === outgoing.accountId).difference, 0);
   const usedBudget = await request('/api/budgets/current', { cookie: staffA });
   assert.equal(usedBudget.allocations[0].usedAmount, 1150);
-  assert.equal(usedBudget.allocations[0].remainingAmount, 18850);
-  await request('/api/periods/eom', { cookie: admin, method: 'POST', body: {}, expected: 400 });
+  assert.equal(usedBudget.allocations[0].remainingAmount, null);
+  assert.equal((await request('/api/budgets/current', { cookie: admin })).allocations[0].remainingAmount, 18850);
+  await request('/api/periods/eom', { cookie: admin, method: 'POST', body: { ownerId: staffAResult.userId }, expected: 400 });
   await request('/api/account-summary?startDate=2026-02-30', { cookie: admin, expected: 400 });
   await request('/api/account-summary', { cookie: staffA, expected: 403 });
 
@@ -542,12 +553,13 @@ async function main() {
   assert.deepEqual(targetOnly.expenseApproval.reasons, ['MONTHLY_ACCOUNT_TARGET']);
   const both = await expense(501, 'Melampaui limit dan target');
   assert.deepEqual(both.expenseApproval.reasons, ['TRANSACTION_LIMIT', 'MONTHLY_ACCOUNT_TARGET']);
-  const targetSnapshot = both.expenseApproval.accounts[0];
+  assert.equal(both.expenseApproval.accounts[0].projectedAmount, null, 'Staf tidak melihat proyeksi gabungan');
+  const bothToken = approvalToken(both.approvalUrl);
+  const targetSnapshot = (await request(`/api/public/approvals/${encodeURIComponent(bothToken)}`, { cookie: admin })).expenseApproval.accounts[0];
   assert.deepEqual([targetSnapshot.targetAmount, targetSnapshot.approvedAmount, targetSnapshot.pendingAmount,
     targetSnapshot.requestedAmount, targetSnapshot.projectedAmount, targetSnapshot.excessAmount], [1310, 1310, 60, 501, 1871, 561]);
   await updateTargets(20000);
-  const bothToken = approvalToken(both.approvalUrl);
-  const afterEdit = await request(`/api/public/approvals/${encodeURIComponent(bothToken)}`);
+  const afterEdit = await request(`/api/public/approvals/${encodeURIComponent(bothToken)}`, { cookie: admin });
   assert.deepEqual(afterEdit.expenseApproval.accounts[0], targetSnapshot, 'Rincian approval harus memakai snapshot pengajuan');
   await request(`/api/public/approvals/${encodeURIComponent(bothToken)}/decision`, {
     method: 'POST', body: { pin: '87654321', decision: 'REJECTED', note: 'Tes pelepasan komitmen pending' }
@@ -564,7 +576,7 @@ async function main() {
   const pendingUmo = await request(`/api/umo/${budgetUmo.umoId}/settlement`, { cookie: staffA, method: 'POST', form: budgetUmoForm });
   assert.equal(pendingUmo.status, 'SETTLEMENT_PENDING');
   const budgetUmoToken = approvalToken(pendingUmo.approvalUrl);
-  const budgetUmoDetail = await request(`/api/public/approvals/${encodeURIComponent(budgetUmoToken)}`);
+  const budgetUmoDetail = await request(`/api/public/approvals/${encodeURIComponent(budgetUmoToken)}`, { cookie: admin });
   assert.deepEqual(budgetUmoDetail.expenseApproval.reasons, ['MONTHLY_ACCOUNT_TARGET']);
   assert.equal((await request('/api/budgets/current', { cookie: staffA })).totals.pendingAmount, 100);
 
@@ -603,7 +615,7 @@ async function main() {
   assert(auditRows.rows.some(row => row.action === 'CLEAR_DATABASE'));
 
   console.log(JSON.stringify({
-    checks: 'passed', version: '1.8.1', users: 4, publicPinApproval: true, persistentApprovalLink: true,
+    checks: 'passed', version: '1.9.0', users: 4, publicPinApproval: true, persistentApprovalLink: true,
     branding: true, responsiveTheme: true, mutationBalance: true, transferDoubleEntry: true,
     umoNoDoubleCharge: true, umoReceiptPdf: true, correctionReversal: true, accountList: true,
     masterCoa: true, singleCoaPerCashAccount: true, accountSummary: true, accountSummaryExport: true, accountComparison: true, underlyingDocument: true,

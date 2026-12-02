@@ -2,7 +2,7 @@ const crypto = require('node:crypto');
 const express = require('express');
 const helmet = require('helmet');
 const { rateLimit } = require('express-rate-limit');
-const { db, nowIso, audit } = require('./db');
+const { db, nowIso, audit, openOwnerPeriod } = require('./db');
 const { newId } = require('./security');
 
 const PORT = Number(process.env.INTEGRATION_PORT || 8095);
@@ -51,12 +51,8 @@ function validateDate(value) {
   return date;
 }
 
-function getOpenPeriod() {
-  return db.prepare("SELECT * FROM accounting_periods WHERE status='OPEN' ORDER BY period_month DESC LIMIT 1").get();
-}
-
-function assertOpenPeriodDate(date) {
-  const open = getOpenPeriod();
+function assertOpenPeriodDate(date, ownerId) {
+  const open = openOwnerPeriod(ownerId);
   if (!open) throw new AppError('Tidak ada periode Kas Kecil yang terbuka.', 409);
   if (!date.startsWith(`${open.period_month}-`)) {
     throw new AppError(`Tanggal pendanaan wajib berada pada periode terbuka ${open.period_month}.`, 409);
@@ -126,6 +122,7 @@ const createFunding = db.transaction(payload => {
   const recipient = db.prepare("SELECT * FROM users WHERE id=? AND active=1 AND auth_source<>'DELEGATE'").get(payload.recipientUserId);
   if (!recipient) throw new AppError('Penerima Kas Kecil tidak ditemukan atau nonaktif.', 404);
 
+  assertOpenPeriodDate(payload.transactionDate, recipient.id);
   const account = ensureIntegrationAccount();
   const transactionId = newId('TRX');
   const referenceNo = nextReferenceNo(payload.transactionDate);
@@ -211,7 +208,6 @@ app.post('/api/integration/v1/funding', (req, res, next) => {
     if (!/^[A-Za-z0-9._:-]{6,100}$/.test(integrationId)) throw new AppError('integrationId tidak valid.');
 
     const transactionDate = validateDate(req.body.transactionDate);
-    assertOpenPeriodDate(transactionDate);
 
     const amount = toAmount(req.body.amount);
     if (amount <= 0) throw new AppError('amount harus lebih dari 0.');

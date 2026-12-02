@@ -61,3 +61,17 @@ test.after(() => {
   try { dbmod.db.close(); } catch {}
   fs.rmSync(temp, { recursive: true, force: true });
 });
+
+test('pendanaan mengikuti periode penerima, bukan periode global lama', () => {
+  const owner = dbmod.db.prepare("SELECT * FROM users WHERE active=1 ORDER BY created_at LIMIT 1").get();
+  const open = dbmod.openOwnerPeriod(owner.id);
+  dbmod.db.prepare("UPDATE owner_accounting_periods SET status='CLOSED' WHERE owner_id=? AND period_month=?").run(owner.id, open.period_month);
+  const [y, m] = open.period_month.split('-').map(Number);
+  const next = new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 7);
+  dbmod.db.prepare("INSERT INTO owner_accounting_periods(owner_id,period_month,status,opening_balance,opened_at,opened_by) VALUES(?,?,'OPEN',100000,?,'SYSTEM')")
+    .run(owner.id, next, dbmod.nowIso());
+  const data = { recipientUserId: owner.id, amount: 50, transactionDate: open.period_month + '-01' };
+  assert.throws(() => createFunding({ ...data, integrationId: 'KB-TEST-CLOSED' }), { status: 409 });
+  assert.equal(createFunding({ ...data, integrationId: 'KB-TEST-000001' }).duplicate, true);
+  assert.equal(createFunding({ ...data, integrationId: 'KB-TEST-OPEN', transactionDate: next + '-01' }).status, 'APPROVED');
+});

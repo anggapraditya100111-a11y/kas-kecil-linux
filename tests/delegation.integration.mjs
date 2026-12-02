@@ -68,6 +68,7 @@ try {
   const other = (await login('staffdua', 'Pegawai12345')).cookie;
   const spv = (await login('spv', 'Pegawai12345')).cookie;
   await put(`/api/admin/users/${spvId}/approval-pin`, admin, { pin: '82736490' });
+  await put(`/api/admin/users/${spvId}/cash-owners`, admin, { ownerIds: [staffId] });
   const { coaId } = await post('/api/admin/coa', admin, { accountNumber: '8123', accountName: 'Delegasi Uji' }, 201);
   const account = (accountCode, transactionScope, approvalLimit = 9999) => post('/api/admin/accounts', admin, {
     accountCode, accountName: accountCode, transactionScope, coaId, approvalLimit, receiptRequired: false
@@ -80,7 +81,7 @@ try {
   assert(grants.staff.every(row => row.staffId !== spvId));
   const config = { staffId, name: 'Pegawai Delegasi', username: 'delegasi.satu', password: 'PasswordAwal123', canTransact: true, accountIds: [allowed] };
   await post('/api/delegations/admin', staff, config, 403);
-  await post('/api/delegations/admin', spv, { ...config, staffId: spvId }, 400);
+  await post('/api/delegations/admin', spv, { ...config, staffId: spvId }, 403);
   const { delegateId } = await post('/api/delegations/admin', spv, config, 201);
   const accountRoute = '/api/delegations/admin/' + delegateId;
   await post('/api/delegations/admin', admin, { ...config, staffId: otherStaffId }, 409);
@@ -161,7 +162,9 @@ try {
   assert.equal((await get('/api/delegations/staff', staff)).totalBalance, 2850);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM ledger_entries WHERE source_id=?').get(draft.transactionId).n, 1);
 
-  await put('/api/budgets/' + month, admin, { totalBudget: 9999, allocationMethod: 'NOMINAL', allocations: [{ accountId: allowed, targetAmount: 275 }] });
+  const adminId = (await get('/api/bootstrap', admin)).user.userId;
+  db.prepare("INSERT INTO cash_budget_modes(period_month,mode,updated_by,updated_at) VALUES(?,'PER_OWNER',?,?)").run(month, adminId, new Date().toISOString());
+  await put('/api/budgets/' + month, admin, { ownerId: staffId, totalBudget: 9999, allocationMethod: 'NOMINAL', allocations: [{ accountId: allowed, targetAmount: 275 }] });
   const onTarget = await tx({ session: delegate, accountId: allowed, amount: 125, label: 'Tepat pada batas' });
   assert.equal((await post(review(onTarget.transactionId), staff, { decision: 'APPROVED' })).status, 'APPROVED', 'Pengajuan sendiri hanya dihitung sekali');
   const exceeds = await tx({ session: delegate, accountId: allowed, amount: 100, label: 'Melampaui target' });
@@ -171,11 +174,12 @@ try {
   const queued = (await get('/api/approvals', spv)).rows.find(row => row.entityId === exceeds.transactionId);
   assert.equal(queued.enteredByName, config.name);
   assert.equal(queued.expenseApproval.accounts[0].pendingAmount, 0);
+  assert.equal((await get('/api/budgets/current', other)).configured, false);
   assert(!(await get('/api/ledger', staff)).rows.some(row => row.transactionId === exceeds.transactionId));
   const token = new URL(escalated.approvalUrl).searchParams.get('approval');
   await post('/api/public/approvals/' + token + '/decision', '', { decision: 'APPROVED', note: '', pin: '82736490' });
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM ledger_entries WHERE source_id=?').get(exceeds.transactionId).n, 1);
-  await put('/api/budgets/' + month, admin, { totalBudget: 9999, allocationMethod: 'NOMINAL', allocations: [{ accountId: allowed, targetAmount: 9999 }] });
+  await put('/api/budgets/' + month, admin, { ownerId: staffId, totalBudget: 9999, allocationMethod: 'NOMINAL', allocations: [{ accountId: allowed, targetAmount: 9999 }] });
   const limitOnly = await tx({ session: delegate, accountId: allowed, amount: 501, label: 'Melampaui limit' });
   const limitReview = await post(review(limitOnly.transactionId), staff, { decision: 'APPROVED' });
   assert.deepEqual(limitReview.expenseApproval.reasons, ['TRANSACTION_LIMIT']);

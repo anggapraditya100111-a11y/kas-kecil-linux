@@ -37,7 +37,7 @@ function canUseAccount(delegateId, accountId) {
 function registerDelegations(app, deps) {
   const { AppError, authMiddleware, localToday, assertOpenTransactionDate, userBalance, staffAvailable,
     readDelegateTransactions, decideDelegateTransaction, revokeUserSessions, toAmount, toBoolean, cleanUsername,
-    idempotencyContext, findIdempotentRequest, rememberIdempotentRequest } = deps;
+    idempotencyContext, findIdempotentRequest, rememberIdempotentRequest, canSeeOwner, managedOwnerIds } = deps;
   const isDelegate = req => req.auth.user.auth_source === 'DELEGATE';
   const isManager = req => !isDelegate(req) && ['SPV','SUPER_USER'].includes(req.auth.user.role);
   const manager = (req, _res, next) => isManager(req)
@@ -80,16 +80,18 @@ function registerDelegations(app, deps) {
     for (const accountId of accounts) insert.run(id, accountId, previous.get(accountId) ?? 1);
   };
 
-  app.get('/api/delegations/admin', authMiddleware, manager, route((_req, res) => {
+  app.get('/api/delegations/admin', authMiddleware, manager, route((req, res) => {
+    const scope = managedOwnerIds(req.auth.user);
     res.json({
-      delegates: db.prepare(`${membersSql} ORDER BY p.name,u.name`).all().map(memberPublic),
-      staff: db.prepare("SELECT id AS staffId,name,username FROM users WHERE role='STAFF' AND auth_source<>'DELEGATE' AND active=1 ORDER BY name").all(),
+      delegates: db.prepare(`${membersSql} ORDER BY p.name,u.name`).all().filter(row => scope === null || scope.includes(row.staff_user_id)).map(memberPublic),
+      staff: db.prepare("SELECT id AS staffId,name,username FROM users WHERE role='STAFF' AND auth_source<>'DELEGATE' AND active=1 ORDER BY name").all().filter(row => scope === null || scope.includes(row.staffId)),
       accounts: db.prepare("SELECT id AS accountId,code AS accountCode,name AS accountName FROM accounts WHERE active=1 AND transaction_scope IN ('KELUAR','BOTH') ORDER BY code").all()
     });
   }));
 
   app.post('/api/delegations/admin', authMiddleware, manager, route((req, res) => {
     const staffId = String(req.body.staffId || '');
+    if (!canSeeOwner(req, staffId)) throw new AppError('Staf ini bukan dalam cakupan penugasan Anda.', 403);
     const name = cleanText(req.body.name, 120);
     const username = cleanUsername(req.body.username);
     if (!name || !/^[a-z0-9._-]{3,40}$/.test(username)) throw new AppError('Nama pegawai atau username delegasi tidak valid.');
@@ -121,6 +123,7 @@ function registerDelegations(app, deps) {
     const data = resetPassword ? hashPassword(req.body.password) : null;
     db.transaction(() => {
       const d = memberFor(req.params.id);
+      if (!canSeeOwner(req, d.staff_user_id)) throw new AppError('Staf ini bukan dalam cakupan penugasan Anda.', 403);
       const active = req.body.active === undefined ? Boolean(d.active) : toBoolean(req.body.active);
       const canTransact = req.body.canTransact === undefined ? Boolean(d.can_transact) : toBoolean(req.body.canTransact);
       const accounts = req.body.accountIds === undefined ? null : normalizeAccounts(req.body.accountIds);
@@ -194,7 +197,7 @@ function registerDelegations(app, deps) {
       const d = memberFor(req.params.id, actor);
       const replay = findIdempotentRequest(actor, context);
       if (replay) return { movementId: replay.entity_id, duplicate: true };
-      const movementDate = assertOpenTransactionDate(localToday(), 'Tanggal transfer internal');
+      const movementDate = assertOpenTransactionDate(localToday(), 'Tanggal transfer internal', actor);
       if (direction === 'TOPUP' && !d.active) throw new AppError('User delegasi nonaktif tidak bisa menerima dana.');
       if (direction === 'TOPUP' && staffAvailable(actor) < amount) throw new AppError('Saldo di tangan staf tidak mencukupi.');
       if (direction === 'RETURN' && walletSummary(d.delegate_user_id).available < amount) throw new AppError('Saldo tersedia delegasi tidak mencukupi. Dana yang masih pending tidak dapat ditarik.');
