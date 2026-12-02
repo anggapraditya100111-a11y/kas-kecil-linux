@@ -355,3 +355,13 @@ html[data-theme="dark"] .modal-close { background: #24344b; color: var(--text); 
 .approval-target-summary summary { cursor: pointer; color: var(--text); font-weight: 700; }
 .approval-target-detail { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; margin: 6px 0 12px; }
 .approval-target-detail dd { margin: 0; font-weight: 700; text-align: right; }
+
+#delegate-login-toggle { margin-block: 8px; }
+.delegate-fieldset { min-inline-size: 0; margin: 4px 0 14px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px; }
+.delegate-fieldset legend { font-weight: 700; padding-inline: 6px; }
+.delegate-account-checks { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 5px 14px; max-height: 275px; overflow-y: auto; }
+.delegate-account-checks .field { margin: 0; }
+.delegate-expense-list { display: grid; gap: 8px; }
+.delegate-expense-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.delegate-expense-row > div:first-child { flex: 1 1 185px; min-width: 0; }
+.delegate-expense-row small { display: block; overflow-wrap: anywhere; }

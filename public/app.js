@@ -16,15 +16,21 @@ const state = {
   pendingCorrectionReason: '',
   pendingTransactionType: '',
   mobileActivityRows: [],
+  loginMode: 'LOCAL',
+  delegationCanTransact: false,
+  delegationReviewCount: 0,
   accessPopup: null
 };
 
 const pages = [
+  { id: 'delegate-home', label: 'Kas Delegasi Saya', group: 'Utama', any: ['delegates.self'] },
   { id: 'dashboard', label: 'Dashboard', group: 'Utama', any: ['dashboard.view'] },
   { id: 'budget', label: 'Pagu Kas', group: 'Utama', any: ['budgets.view'] },
   { id: 'transaction', label: 'Input Transaksi', group: 'Utama', any: ['transactions.create'] },
   { id: 'ledger', label: 'Buku Kas', group: 'Utama', any: ['ledger.view_self', 'ledger.view_all'] },
   { id: 'transfers', label: 'Transfer Kas', group: 'Utama', any: ['transfers.create', 'transfers.view_self', 'transfers.view_all'] },
+  { id: 'delegate-staff', label: 'Kas Delegasi', group: 'Utama', any: ['delegates.own'] },
+  { id: 'delegate-admin', label: 'User Delegasi', group: 'Administrasi', any: ['delegates.manage'] },
   { id: 'umo', label: 'Uang Muka Operasional', group: 'Utama', any: ['umo.create', 'umo.view_self', 'umo.view_all'] },
   { id: 'corrections', label: 'Koreksi Transaksi', group: 'Utama', any: ['corrections.create', 'corrections.view_all'] },
   { id: 'approval', label: 'Approval', group: 'Utama', any: ['approvals.view'], badge: true },
@@ -46,7 +52,8 @@ const pages = [
 document.addEventListener('DOMContentLoaded', init);
 document.getElementById('login-form').addEventListener('submit', login);
 document.getElementById('access-login-button')?.addEventListener('click', startAccessLogin);
-document.getElementById('local-login-toggle')?.addEventListener('click', () => document.getElementById('local-login-area')?.classList.toggle('hidden'));
+document.getElementById('local-login-toggle')?.addEventListener('click', () => toggleAccountLogin('LOCAL'));
+document.getElementById('delegate-login-toggle')?.addEventListener('click', () => toggleAccountLogin('DELEGATE'));
 document.getElementById('logout-button').addEventListener('click', openLogoutChoices);
 document.getElementById('modal-close').addEventListener('click', closeModal);
 document.getElementById('modal').addEventListener('click', event => { if (event.target.id === 'modal') closeModal(); });
@@ -109,6 +116,7 @@ async function renderPublicApproval() {
       <div><span class="muted">Akun/Alur</span><h3>${escapeHtml(row.accountName || '-')}</h3></div>
       <div><span class="muted">Nominal</span><h3>${money(row.amount)}</h3></div></div>
       <div class="detail-list"><p><strong>Dibuat oleh:</strong> ${escapeHtml(row.createdByName || '-')}</p>
+      ${row.delegated ? `<p><strong>Dicatat oleh:</strong> ${escapeHtml(row.enteredByName)} (user delegasi)</p>` : ''}
       <p><strong>Pihak terkait:</strong> ${escapeHtml(row.counterparty || '-')}</p>
       ${row.dueDate ? `<p><strong>Batas pertanggungjawaban:</strong> ${escapeHtml(row.dueDate)}</p>` : ''}
       <p><strong>Keterangan:</strong><br>${escapeHtml(row.description || '-')}</p></div>
@@ -265,10 +273,27 @@ function configureAccessLogin(auth = {}) {
     : 'Koneksi AXINDO Access belum aktif pada server.';
   document.getElementById('local-login-toggle')?.classList.toggle('hidden', !local || !enabled);
   document.getElementById('local-login-area')?.classList.toggle('hidden', enabled || !local);
+  state.loginMode = 'LOCAL';
+  text('local-login-submit', 'Masuk dengan akun lokal');
+  document.getElementById('delegate-login-toggle')?.setAttribute('aria-expanded', 'false');
   const description = document.getElementById('login-description');
   if (description) description.textContent = enabled
-    ? 'Gunakan AXINDO ID. Login lokal hanya tersedia untuk Super User darurat.'
+    ? 'Gunakan AXINDO ID atau masuk dengan akun delegasi yang diberikan SPV atau Super User.'
     : 'Gunakan akun internal yang diberikan Super User.';
+}
+
+function toggleAccountLogin(mode) {
+  const area = document.getElementById('local-login-area');
+  const visible = state.loginMode !== mode || area.classList.contains('hidden');
+  if (state.loginMode !== mode) {
+    document.getElementById('username').value = '';
+    document.getElementById('password').value = '';
+  }
+  state.loginMode = mode;
+  area.classList.toggle('hidden', !visible);
+  text('local-login-submit', mode === 'DELEGATE' ? 'Masuk dengan akun delegasi' : 'Masuk dengan akun lokal');
+  document.getElementById('delegate-login-toggle')?.setAttribute('aria-expanded', String(visible && mode === 'DELEGATE'));
+  if (visible) document.getElementById('username')?.focus();
 }
 
 function randomAccessChannel() {
@@ -408,7 +433,7 @@ async function startAccessLogin() {
 async function login(event) {
   event.preventDefault(); setLoading(true);
   try {
-    await api('/api/auth/login', { method: 'POST', body: { username: value('username'), password: value('password') } });
+    await api('/api/auth/login', { method: 'POST', body: { username: value('username'), password: document.getElementById('password').value, loginMode: state.loginMode } });
     document.getElementById('password').value = '';
     await bootstrap(); showApp();
     await openPage(approvalToken && allowedPage('approval') ? 'approval' : firstAllowedPage());
@@ -417,6 +442,7 @@ async function login(event) {
 }
 
 function openLogoutChoices() {
+  if (state.user?.authSource === 'DELEGATE') return logout('local');
   openModal(`<div class="logout-sheet"><div class="mobile-sheet-handle"></div><span class="logout-eyebrow">Keamanan akun</span><h2>Pilih cara keluar</h2><p class="muted">Pilih apakah sesi AXINDO Access juga ingin diakhiri.</p><div class="logout-choice-list"><button type="button" class="logout-choice logout-choice-primary" data-logout-scope="axindo"><span class="logout-choice-icon">⇥</span><span><strong>Keluar dari AXINDO</strong><small>Keluar dari Kas Kecil dan akhiri sesi AXINDO Access.</small></span></button><button type="button" class="logout-choice" data-logout-scope="local"><span class="logout-choice-icon">↪</span><span><strong>Keluar dari aplikasi ini saja</strong><small>Sesi aplikasi AXINDO lain tetap aktif.</small></span></button></div></div>`);
   document.querySelectorAll('[data-logout-scope]').forEach(button => button.addEventListener('click', () => logout(button.dataset.logoutScope)));
 }
@@ -439,6 +465,8 @@ async function bootstrap() {
   state.budget = data.budget || null;
   state.openPeriod = data.openPeriod || null;
   state.approvalCount = Number(data.approvalCount || 0);
+  state.delegationCanTransact = Boolean(data.delegationCanTransact);
+  state.delegationReviewCount = Number(data.delegationReviewCount || 0);
   text('app-name', state.config.appName);
   text('company-name', state.config.companyName);
   text('user-name', state.user.name);
@@ -456,6 +484,10 @@ async function bootstrap() {
 
 function has(code) { return state.permissions.has(code); }
 function allowedPage(pageId) {
+  if (state.user?.authSource === 'DELEGATE') {
+    if (state.user.mustChangePassword) return pageId === 'profile';
+    if (pageId === 'transaction') return state.delegationCanTransact && Boolean(state.accounts.length);
+  }
   const page = pages.find(item => item.id === pageId);
   return page && (page.always || page.any.some(has));
 }
@@ -497,17 +529,19 @@ function renderMobileNavigation() {
     dashboard: ['dashboard'],
     mutations: ['mutations'],
     activity: ['activity', 'ledger', 'approval'],
-    profile: ['profile', 'budget', 'account-list', 'account-summary', 'account-comparison', 'users', 'access', 'accounts', 'settings', 'database', 'audit']
+    profile: ['profile', 'budget', 'account-list', 'account-summary', 'account-comparison', 'users', 'access', 'coa', 'accounts',
+      'settings', 'database', 'audit', 'delegate-admin', 'delegate-staff']
   };
   document.querySelectorAll('[data-mobile-page]').forEach(button => {
-    const target = button.dataset.mobilePage;
+    const target = button.getAttribute('aria-label') === 'Beranda' ? (has('delegates.self') ? 'delegate-home' : 'dashboard') : button.dataset.mobilePage;
+    button.dataset.mobilePage = target;
     button.hidden = !allowedPage(target);
     button.classList.toggle('active', (aliases[target] || [target]).includes(state.currentPage));
   });
   const transactionPages = ['transaction', 'transfers', 'umo', 'corrections'];
   const transactionButton = document.getElementById('mobile-transaction-button');
   if (transactionButton) {
-    const available = has('transactions.create') || has('transfers.create') || has('umo.create') || has('corrections.create');
+    const available = allowedPage('transaction') || has('transfers.create') || has('umo.create') || has('corrections.create');
     transactionButton.hidden = !available;
     transactionButton.classList.toggle('active', transactionPages.includes(state.currentPage));
   }
@@ -528,9 +562,9 @@ function mobileIcon(name) {
 
 function mobileTransactionActions() {
   const actions = [];
-  if (has('transactions.create')) {
+  if (allowedPage('transaction')) {
     actions.push({ target: 'transaction', type: 'KELUAR', label: 'Pengeluaran', description: 'Catat pembayaran atau biaya kas kecil', icon: 'expense' });
-    actions.push({ target: 'transaction', type: 'MASUK', label: 'Kas Masuk', description: 'Catat penerimaan kas', icon: 'income' });
+    if (!has('delegates.self')) actions.push({ target: 'transaction', type: 'MASUK', label: 'Kas Masuk', description: 'Catat penerimaan kas', icon: 'income' });
   }
   if (has('umo.create')) actions.push({ target: 'umo', label: 'Uang Muka Operasional', description: 'Pencairan dan pertanggungjawaban UMO', icon: 'umo' });
   if (has('transfers.create')) actions.push({ target: 'transfers', label: 'Transfer Kas', description: 'Kirim kas kepada staff lain', icon: 'transfer' });
@@ -563,7 +597,8 @@ async function openPage(pageId) {
     budget: renderBudget, 'account-list': renderAccountList, 'account-summary': renderAccountSummary, 'account-comparison': renderAccountComparison,
     transfers: renderTransfers, umo: renderUmo, corrections: renderCorrections,
     approval: renderApproval, users: renderUsers, access: renderAccess, coa: renderCoa, accounts: renderAccounts, settings: renderSettings,
-    database: renderDatabaseMaintenance, audit: renderAudit, profile: renderProfile };
+    database: renderDatabaseMaintenance, audit: renderAudit, profile: renderProfile,
+    'delegate-admin': renderDelegateAdmin, 'delegate-staff': renderStaffDelegation, 'delegate-home': renderDelegateHome };
   setLoading(true);
   try { await renderers[pageId](); }
   catch (error) { toast(error.message, true); }
@@ -594,6 +629,7 @@ async function renderDashboard(userId = 'ALL', startDate = '', endDate = '') {
       </div>
     </section>
     <section class="mobile-dashboard-content">
+      ${has('delegates.own') ? `<button type="button" class="mobile-info-card" data-open-delegate-staff><span class="mobile-info-icon">⇄</span><span><strong>Kas Delegasi</strong><small>${state.delegationReviewCount ? state.delegationReviewCount + ' menunggu persetujuan Anda' : 'Lihat pembagian saldo dan pengajuan'}</small></span><span>›</span></button>` : ''}
       ${quickActions ? `<div class="mobile-section-head"><h3>Aksi Cepat</h3></div><div class="mobile-quick-grid">${quickActions}</div>` : ''}
       <div class="mobile-section-head"><h3>Tahap Berikut</h3>${state.approvalCount ? '<button type="button" data-mobile-open-activity>Lihat semua</button>' : ''}</div>
       ${state.approvalCount
@@ -611,6 +647,7 @@ async function renderDashboard(userId = 'ALL', startDate = '', endDate = '') {
       </form></div>
       <div class="grid-3">
         <div class="card metric"><span>Saldo kas sampai ${escapeHtml(data.endDate)}</span><strong>${money(data.cashBalance)}</strong></div>
+        ${data.delegateBalances?.delegatedBalance ? `<div class="card metric"><span>Di tangan staf</span><strong>${money(data.delegateBalances.staffBalance)}</strong></div><div class="card metric"><span>Di tangan delegasi</span><strong>${money(data.delegateBalances.delegatedBalance)}</strong></div>` : ''}
         <div class="card metric pending"><span>UMO belum dipertanggungjawabkan</span><strong>${money(data.umoOutstanding)}</strong></div>
         <div class="card metric in"><span>Kas masuk approved</span><strong>${money(data.totalIn)}</strong></div>
         <div class="card metric out"><span>Kas keluar approved</span><strong>${money(data.totalOut)}</strong></div>
@@ -639,6 +676,7 @@ async function renderDashboard(userId = 'ALL', startDate = '', endDate = '') {
   }));
   document.querySelectorAll('[data-mobile-open-activity]').forEach(button => button.addEventListener('click', () => openPage('activity')));
   document.querySelector('[data-mobile-open-approval]')?.addEventListener('click', () => openPage('approval'));
+  document.querySelector('[data-open-delegate-staff]')?.addEventListener('click', () => openPage('delegate-staff'));
   bindMobileActivityCards();
 }
 
@@ -738,7 +776,7 @@ function renderTransaction() {
       ${state.accounts.length ? '' : '<div class="notice warn">Belum ada akun kas aktif. Hubungi Super User.</div>'}
       <form id="transaction-form">
         <div class="grid-3">
-          <div class="field"><label for="tx-type">Jenis transaksi</label><select id="tx-type" name="type"><option value="KELUAR">Kas Keluar</option><option value="MASUK">Kas Masuk</option></select></div>
+          <div class="field"><label for="tx-type">Jenis transaksi</label><select id="tx-type" name="type"><option value="KELUAR">Kas Keluar</option>${has('delegates.self') ? '' : '<option value="MASUK">Kas Masuk</option>'}</select></div>
           <div class="field"><label for="tx-date">Tanggal</label><input id="tx-date" name="transactionDate" type="date" value="${todayInput()}" required></div>
           <div class="field"><label for="tx-account">Akun</label><select id="tx-account" name="accountId" required></select><small id="tx-account-info" class="muted"></small></div>
         </div>
@@ -751,7 +789,7 @@ function renderTransaction() {
     </div>`;
   const type = document.getElementById('tx-type');
   if (state.pendingTransactionType) {
-    type.value = state.pendingTransactionType;
+    type.value = has('delegates.self') ? 'KELUAR' : state.pendingTransactionType;
     state.pendingTransactionType = '';
   }
   type.addEventListener('change', updateAccountOptions);
@@ -799,7 +837,7 @@ async function submitTransaction(event) {
     refreshAfterFinancialSave();
     if (!submission.form.isConnected) return;
     const replay = result.duplicate ? '<br><small>Permintaan sebelumnya ditemukan; tidak dibuat transaksi ganda.</small>' : '';
-    document.getElementById('tx-result').innerHTML = `<div class="notice success"><strong>${escapeHtml(result.transactionNo)}</strong> tersimpan dengan status <strong>${escapeHtml(result.status)}</strong>.${replay}${result.approvalUrl ? `<br><br><label>Tautan approval</label><div class="copy-row"><input id="approval-url" class="readonly-link" readonly aria-readonly="true" value="${escapeHtml(result.approvalUrl)}"><button id="copy-approval" type="button" class="btn btn-sm">Salin tautan</button></div>` : ''}</div>${expenseApprovalDetails(result.expenseApproval)}`;
+    document.getElementById('tx-result').innerHTML = `<div class="notice success"><strong>${escapeHtml(result.transactionNo)}</strong> <strong>${escapeHtml(result.delegationStage === 'STAFF' ? 'menunggu persetujuan staf' : result.delegationStage === 'SPV' ? 'menunggu approval lanjutan' : `tersimpan dengan status ${result.status}`)}</strong>.${replay}${result.approvalUrl ? `<br><br><label>Tautan approval</label><div class="copy-row"><input id="approval-url" class="readonly-link" readonly aria-readonly="true" value="${escapeHtml(result.approvalUrl)}"><button id="copy-approval" type="button" class="btn btn-sm">Salin tautan</button></div>` : ''}</div>${expenseApprovalDetails(result.expenseApproval)}`;
     if (result.approvalUrl) document.getElementById('copy-approval').addEventListener('click', () => copyText(result.approvalUrl));
     submission.form.reset();
     transactionReceiptState.get(submission.form)?.clear();
@@ -1325,7 +1363,7 @@ function approvalCard(row) {
 
 function approvalTable(rows) {
   if (!rows.length) return empty('Tidak ada data yang menunggu approval.');
-  return `<div class="table-wrap"><table><thead><tr><th>No./Jenis</th><th>Tanggal</th><th>Pengguna</th><th>Akun/Alur</th><th>Keterangan</th><th>Nominal</th><th>Aksi</th></tr></thead><tbody>${rows.map(row => `<tr><td><strong>${escapeHtml(row.referenceNo || row.transactionNo)}</strong><br><span class="muted">${escapeHtml(row.title || row.entityType)}</span></td><td>${escapeHtml(row.transactionDate)}</td><td>${escapeHtml(row.createdByName)}</td><td>${escapeHtml(row.accountCode || '')} — ${escapeHtml(row.accountName)}${row.coaNumber ? `<br><span class="muted">COA ${escapeHtml(row.coaNumber)} — ${escapeHtml(row.coaName)}</span>` : ''}</td><td>${escapeHtml(row.description)}${expenseApprovalDetails(row.expenseApproval, true)}</td><td class="amount">${money(row.amount)}</td><td><div class="actions"><button class="btn btn-sm" data-approval-link="${escapeHtml(row.approvalId)}">Salin link</button>${row.receiptAvailable ? `<button class="btn btn-sm" data-approval-receipt="${escapeHtml(row.approvalId)}">Bukti (${row.receipts?.length || 1})</button>` : ''}${row.underlyingAvailable ? `<button class="btn btn-sm" data-approval-underlying="${escapeHtml(row.approvalId)}">Underlying</button>` : ''}${has('approvals.decide') ? `<button class="btn btn-success btn-sm" data-decision="APPROVED" data-approval-id="${escapeHtml(row.approvalId)}">Setujui</button><button class="btn btn-danger btn-sm" data-decision="REJECTED" data-approval-id="${escapeHtml(row.approvalId)}">Tolak</button>` : ''}</div></td></tr>`).join('')}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>No./Jenis</th><th>Tanggal</th><th>Pengguna</th><th>Akun/Alur</th><th>Keterangan</th><th>Nominal</th><th>Aksi</th></tr></thead><tbody>${rows.map(row => `<tr><td><strong>${escapeHtml(row.referenceNo || row.transactionNo)}</strong><br><span class="muted">${escapeHtml(row.title || row.entityType)}</span></td><td>${escapeHtml(row.transactionDate)}</td><td>${escapeHtml(row.createdByName)}${row.delegated ? `<br><span class="muted">Delegasi: ${escapeHtml(row.enteredByName)}</span>` : ''}</td><td>${escapeHtml(row.accountCode || '')} — ${escapeHtml(row.accountName)}${row.coaNumber ? `<br><span class="muted">COA ${escapeHtml(row.coaNumber)} — ${escapeHtml(row.coaName)}</span>` : ''}</td><td>${escapeHtml(row.description)}${expenseApprovalDetails(row.expenseApproval, true)}</td><td class="amount">${money(row.amount)}</td><td><div class="actions"><button class="btn btn-sm" data-approval-link="${escapeHtml(row.approvalId)}">Salin link</button>${row.receiptAvailable ? `<button class="btn btn-sm" data-approval-receipt="${escapeHtml(row.approvalId)}">Bukti (${row.receipts?.length || 1})</button>` : ''}${row.underlyingAvailable ? `<button class="btn btn-sm" data-approval-underlying="${escapeHtml(row.approvalId)}">Underlying</button>` : ''}${has('approvals.decide') ? `<button class="btn btn-success btn-sm" data-decision="APPROVED" data-approval-id="${escapeHtml(row.approvalId)}">Setujui</button><button class="btn btn-danger btn-sm" data-decision="REJECTED" data-approval-id="${escapeHtml(row.approvalId)}">Tolak</button>` : ''}</div></td></tr>`).join('')}</tbody></table></div>`;
 }
 
 function bindApprovalReceiptButtons(rows) {
@@ -1777,6 +1815,7 @@ function renderProfile() {
     return;
   }
   document.getElementById('page').innerHTML = `${mobilePanel}<div class="page-head"><div><h2>Keamanan Akun</h2><p>Kelola password dan PIN approval Anda.</p></div></div><div class="section-grid"><div class="card"><h3>Ubah Password</h3><form id="password-form"><div class="field"><label>Password lama</label><input id="old-password" type="password" required></div><div class="field"><label>Password baru</label><input id="new-password-profile" type="password" minlength="8" required></div><div class="field"><label>Ulangi password baru</label><input id="confirm-password" type="password" minlength="8" required></div><button class="btn btn-primary" type="submit">Ubah password</button></form></div>${has('approvals.decide') ? `<div class="card"><h3>PIN Approval</h3><p class="muted">PIN harus unik dan terdiri dari tepat 8 digit angka.</p><form id="pin-form"><div class="field"><label>Password saat ini</label><input id="pin-current-password" type="password" required></div><div class="field"><label>PIN baru</label><input id="profile-pin" type="password" inputmode="numeric" maxlength="8" pattern="[0-9]{8}" required></div><div class="field"><label>Ulangi PIN</label><input id="profile-pin-confirm" type="password" inputmode="numeric" maxlength="8" pattern="[0-9]{8}" required></div><button class="btn btn-primary" type="submit">Simpan PIN</button></form></div>` : ''}</div>`;
+  if (state.user?.mustChangePassword) document.getElementById('page').insertAdjacentHTML('afterbegin', '<div class="notice warn">Ganti password awal sebelum memakai Kas Delegasi.</div>');
   bindMobileAccountPanel();
   document.getElementById('password-form')?.addEventListener('submit', changePassword);
   const pinForm = document.getElementById('pin-form'); if (pinForm) pinForm.addEventListener('submit', changeApprovalPin);
@@ -1793,9 +1832,16 @@ async function changeApprovalPin(event) {
 
 async function changePassword(event) {
   event.preventDefault();
-  if (value('new-password-profile') !== value('confirm-password')) return toast('Konfirmasi password baru tidak sama.', true);
+  const newPassword = document.getElementById('new-password-profile').value;
+  if (newPassword !== document.getElementById('confirm-password').value) return toast('Konfirmasi password baru tidak sama.', true);
   setLoading(true);
-  try { await api('/api/auth/change-password', { method: 'POST', body: { oldPassword: value('old-password'), newPassword: value('new-password-profile') } }); showLogin(); toast('Password berhasil diubah. Silakan login kembali.'); }
+  try {
+    const delegated = has('delegates.self');
+    await api('/api/auth/change-password', { method: 'POST', body: { oldPassword: document.getElementById('old-password').value, newPassword } });
+    showLogin();
+    if (delegated) toggleAccountLogin('DELEGATE');
+    toast('Password berhasil diubah. Silakan login kembali.');
+  }
   catch (error) { toast(error.message, true); } finally { setLoading(false); }
 }
 
@@ -1803,7 +1849,7 @@ function transactionTable(rows, withReceipt) {
   if (!rows.length) return empty('Belum ada transaksi.');
   const canReceipt = has('receipts.view_all') || has('receipts.view_self');
   const hasActions = withReceipt && (canReceipt || rows.some(row => row.approvalId));
-  return `<div class="table-wrap"><table><thead><tr><th>No.</th><th>Tanggal</th><th>Pengguna</th><th>Jenis</th><th>Akun</th><th>Keterangan</th><th>Status</th><th>Nominal</th>${hasActions ? '<th>Aksi</th>' : ''}</tr></thead><tbody>${rows.map(row => `<tr><td>${escapeHtml(row.transactionNo)}</td><td>${escapeHtml(row.transactionDate)}</td><td>${escapeHtml(row.createdByName)}</td><td>${escapeHtml(typeLabel(row.type))}</td><td>${escapeHtml(row.accountName)}</td><td>${escapeHtml(row.description)}</td><td>${statusHtml(row.status)}</td><td class="amount">${money(row.amount)}</td>${hasActions ? `<td><div class="actions">${canReceipt && row.receiptAvailable ? `<button class="btn btn-sm" data-receipt="${escapeHtml(row.transactionId)}">Bukti</button>` : ''}${canReceipt && row.underlyingAvailable ? `<button class="btn btn-sm" data-underlying="${escapeHtml(row.transactionId)}">Underlying</button>` : ''}${row.approvalId ? `<button class="btn btn-sm" data-approval-link="${escapeHtml(row.approvalId)}">Salin link approval</button>` : ''}</div></td>` : ''}</tr>`).join('')}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>No.</th><th>Tanggal</th><th>Pengguna</th><th>Jenis</th><th>Akun</th><th>Keterangan</th><th>Status</th><th>Nominal</th>${hasActions ? '<th>Aksi</th>' : ''}</tr></thead><tbody>${rows.map(row => `<tr><td>${escapeHtml(row.transactionNo)}</td><td>${escapeHtml(row.transactionDate)}</td><td>${escapeHtml(row.createdByName)}${row.delegated ? `<br><span class="muted">Delegasi: ${escapeHtml(row.enteredByName)}</span>` : ''}</td><td>${escapeHtml(typeLabel(row.type))}</td><td>${escapeHtml(row.accountName)}</td><td>${escapeHtml(row.description)}</td><td>${statusHtml(row.status)}</td><td class="amount">${money(row.amount)}</td>${hasActions ? `<td><div class="actions">${canReceipt && row.receiptAvailable ? `<button class="btn btn-sm" data-receipt="${escapeHtml(row.transactionId)}">Bukti</button>` : ''}${canReceipt && row.underlyingAvailable ? `<button class="btn btn-sm" data-underlying="${escapeHtml(row.transactionId)}">Underlying</button>` : ''}${row.approvalId ? `<button class="btn btn-sm" data-approval-link="${escapeHtml(row.approvalId)}">Salin link approval</button>` : ''}</div></td>` : ''}</tr>`).join('')}</tbody></table></div>`;
 }
 
 function bindReceiptButtons(root = document) {
@@ -2030,7 +2076,7 @@ function bindApprovalLinkButtons(root = document) {
 }
 
 function statusHtml(status) { const value = String(status || '').toUpperCase(); return `<span class="status status-${value.toLowerCase()}">${escapeHtml(value)}</span>`; }
-function roleLabel(role) { return ({ STAFF: 'Staff', SPV: 'Supervisor', SUPER_USER: 'Super User' })[role] || role; }
+function roleLabel(role) { return ({ STAFF: 'Staff', DELEGATE: 'User Delegasi', SPV: 'Supervisor', SUPER_USER: 'Super User' })[role] || role; }
 function typeLabel(type) { return ({ MASUK: 'Kas Masuk', KELUAR: 'Kas Keluar', BOTH: 'Kas Masuk & Keluar', PENYESUAIAN: 'Penyesuaian' })[type] || type; }
 function sourceLabel(type) { return ({ TRANSACTION: 'Transaksi', TRANSFER: 'Transfer Kas', UMO_ISSUE: 'Pencairan UMO', UMO_RETURN: 'Pengembalian UMO', UMO_EXTRA: 'Tambahan UMO', CORRECTION_REVERSAL: 'Koreksi/Reversal' })[type] || type; }
 function money(number) { return new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(Number(number || 0)); }

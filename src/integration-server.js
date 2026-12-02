@@ -123,7 +123,7 @@ const createFunding = db.transaction(payload => {
   const existing = existingFunding(payload.integrationId);
   if (existing) return fundingResponse(existing, true);
 
-  const recipient = db.prepare('SELECT * FROM users WHERE id=? AND active=1').get(payload.recipientUserId);
+  const recipient = db.prepare("SELECT * FROM users WHERE id=? AND active=1 AND auth_source<>'DELEGATE'").get(payload.recipientUserId);
   if (!recipient) throw new AppError('Penerima Kas Kecil tidak ditemukan atau nonaktif.', 404);
 
   const account = ensureIntegrationAccount();
@@ -192,7 +192,7 @@ app.get('/health', (_req, res) => {
 app.use('/api/integration', requireIntegrationKey);
 
 app.get('/api/integration/v1/users', (_req, res) => {
-  const users = db.prepare("SELECT * FROM users WHERE active=1 ORDER BY name COLLATE NOCASE").all().map(publicUser);
+  const users = db.prepare("SELECT * FROM users WHERE active=1 AND auth_source<>'DELEGATE' ORDER BY name COLLATE NOCASE").all().map(publicUser);
   res.json({ users });
 });
 

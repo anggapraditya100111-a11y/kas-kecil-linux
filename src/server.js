@@ -32,6 +32,7 @@ const {
   localPeriodMonth
 } = require('./db');
 const { ROLE_DEFAULTS } = require('./permissions');
+const { registerDelegations, findDelegation, walletSummary, allocatedToDelegates, canUseAccount } = require('./delegation');
 const access = require('./access');
 const {
   randomToken,
@@ -53,7 +54,7 @@ const {
 } = require('./security');
 
 const PORT = Number(process.env.PORT || 8090);
-const APP_VERSION = '1.7.5';
+const APP_VERSION = '1.8.0';
 const MAX_TRANSACTION_RECEIPTS = 5;
 const APPROVAL_NO_EXPIRY = '9999-12-31T23:59:59.999Z';
 const SERVICE_NAME = process.env.SERVICE_NAME || 'kas-kecil';
@@ -263,7 +264,7 @@ function authMiddleware(req, _res, next) {
   if (!rawToken) return next(new AppError('Silakan login kembali.', 401));
   const session = db.prepare(`
     SELECT s.*, s.auth_source AS session_auth_source, u.id AS uid, u.name, u.username, u.email,
-      u.role, u.active, u.last_login, u.auth_source AS user_auth_source, u.approval_pin_hash
+      u.role, u.active, u.last_login, u.auth_source AS user_auth_source, u.approval_pin_hash, u.must_change_password
     FROM sessions s JOIN users u ON u.id = s.user_id
     WHERE s.token_hash = ?
   `).get(hashToken('SESSION', rawToken));
@@ -283,9 +284,28 @@ function authMiddleware(req, _res, next) {
     last_login: session.last_login,
     auth_source: session.user_auth_source || session.session_auth_source || 'LOCAL',
     session_auth_source: session.session_auth_source || 'LOCAL',
-    approval_pin_hash: session.approval_pin_hash
+    approval_pin_hash: session.approval_pin_hash,
+    must_change_password: session.must_change_password
   };
-  req.auth = { user, permissions: new Set(getUserPermissions(user.id, user.role)), sessionHash: session.token_hash };
+  const delegation = user.auth_source === 'DELEGATE' ? findDelegation(user.id) : null;
+  if (user.auth_source === 'DELEGATE') {
+    if (!delegation?.staff_active) return next(new AppError('Sesi delegasi tidak tersedia. Hubungi SPV atau Super User.', 401));
+    const route = req.path;
+    const get = ['GET','HEAD'].includes(req.method);
+    const management = (get && route === '/api/bootstrap') ||
+      (req.method === 'POST' && ['/api/auth/logout','/api/auth/change-password'].includes(route));
+    const scoped = (get && (route === '/api/delegations/self' || /^\/api\/(?:receipts|underlying-documents)\//.test(route))) ||
+      (req.method === 'POST' && route === '/api/transactions');
+    if (!management && (!scoped || user.must_change_password)) {
+      return next(new AppError(user.must_change_password ? 'Ganti password awal terlebih dahulu.' : 'Menu tidak tersedia untuk user delegasi.', 403));
+    }
+  }
+  const permissions = new Set(getUserPermissions(user.id, user.role));
+  if (!delegation && ['SPV','SUPER_USER'].includes(user.role)) permissions.add('delegates.manage');
+  if (!delegation && (user.role === 'STAFF' || db.prepare('SELECT 1 FROM staff_delegations WHERE staff_user_id=? LIMIT 1').get(user.id))) {
+    permissions.add('delegates.own');
+  }
+  req.auth = { user, permissions, delegation, sessionHash: session.token_hash };
   next();
 }
 
@@ -414,6 +434,10 @@ function transactionPublic(row) {
     underlyingMime: row.underlying_mime || '',
     createdBy: row.created_by,
     createdByName: row.created_by_name,
+    enteredByName: row.delegate_user_id ? db.prepare('SELECT name FROM users WHERE id=?').get(row.delegate_user_id)?.name || '' : (row.created_by_name || ''),
+    delegated: Boolean(row.delegate_user_id),
+    delegationStage: row.delegate_user_id && row.status === 'PENDING' ? (row.delegate_reviewed_at ? 'SPV' : 'STAFF') : '',
+    delegateReviewedAt: row.delegate_reviewed_at || '',
     approvedByName: row.approved_by_name || '',
     rejectionReason: row.rejection_reason || '',
     createdAt: row.created_at,
@@ -456,6 +480,10 @@ function userBalance(userId) {
   const row = db.prepare(`SELECT COALESCE(SUM(CASE WHEN direction='IN' THEN amount ELSE -amount END),0) AS balance
     FROM ledger_entries WHERE user_id=?`).get(userId);
   return Number(row.balance || 0);
+}
+
+function staffAvailable(userId) {
+  return userBalance(userId) - allocatedToDelegates(userId);
 }
 
 function postLedger({ userId, entryDate, direction, amount, sourceType, sourceId, referenceNo, description, accountId = null, counterpartUserId = null, createdBy }) {
@@ -570,13 +598,15 @@ function pendingApprovalUrl(req, entityType, entityId) {
 
 function idempotentEntityResponse(req, entityType, entityId, duplicate = false) {
   if (entityType === 'TRANSACTION') {
-    const row = db.prepare('SELECT id,transaction_no,status FROM transactions WHERE id=?').get(entityId);
+    const row = db.prepare('SELECT id,transaction_no,status,delegate_user_id,delegate_reviewed_at FROM transactions WHERE id=?').get(entityId);
     if (!row) throw new AppError('Referensi transaksi duplikat tidak ditemukan.', 409);
-    const approval = row.status === 'PENDING'
+    const showApproval = !req.auth.delegation && row.status === 'PENDING' && (!row.delegate_user_id || Boolean(row.delegate_reviewed_at));
+    const approval = showApproval
       ? db.prepare("SELECT expense_context_json FROM approval_requests WHERE entity_type='TRANSACTION' AND entity_id=? AND decision='PENDING'").get(row.id)
       : null;
     return { ok: true, transactionId: row.id, transactionNo: row.transaction_no, status: row.status,
-      approvalUrl: pendingApprovalUrl(req, 'TRANSACTION', row.id), expenseApproval: expenseApprovalContext(approval), duplicate };
+      approvalUrl: showApproval ? pendingApprovalUrl(req, 'TRANSACTION', row.id) : '', expenseApproval: expenseApprovalContext(approval),
+      delegationStage: row.delegate_user_id && row.status === 'PENDING' ? (row.delegate_reviewed_at ? 'SPV' : 'STAFF') : '', duplicate };
   }
   if (entityType === 'TRANSFER') {
     const row = db.prepare('SELECT id,transfer_no,status FROM cash_transfers WHERE id=?').get(entityId);
@@ -631,7 +661,7 @@ function resolveLedgerScope(req, query = {}, exportMode = false) {
 
 function queryLedger(req, query = {}, limit = 500, exportMode = false) {
   const userScope = resolveLedgerScope(req, query, exportMode);
-  const where = [];
+  const where = ["(t.delegate_user_id IS NULL OR t.status IN ('APPROVED','CORRECTED'))"];
   const params = [];
   if (userScope) { where.push('t.created_by = ?'); params.push(userScope); }
   if (query.startDate) { where.push('t.transaction_date >= ?'); params.push(String(query.startDate)); }
@@ -640,7 +670,8 @@ function queryLedger(req, query = {}, limit = 500, exportMode = false) {
   if (query.type) { where.push('t.type = ?'); params.push(String(query.type).toUpperCase()); }
   if (query.accountId) { where.push('t.account_id = ?'); params.push(String(query.accountId)); }
   if (query.search) {
-    where.push(`(LOWER(t.transaction_no || ' ' || t.description || ' ' || COALESCE(t.counterparty,'') || ' ' || a.code || ' ' || a.name || ' ' || COALESCE(c.account_number,'') || ' ' || COALESCE(c.account_name,'')) LIKE ?)`);
+    where.push(`(LOWER(t.transaction_no || ' ' || t.description || ' ' || COALESCE(t.counterparty,'') || ' ' || a.code || ' ' || a.name || ' ' ||
+      COALESCE(c.account_number,'') || ' ' || COALESCE(c.account_name,'') || ' ' || COALESCE((SELECT name FROM users WHERE id=t.delegate_user_id),'')) LIKE ?)`);
     params.push(`%${String(query.search).trim().toLowerCase()}%`);
   }
   params.push(limit);
@@ -699,7 +730,7 @@ function dashboardData(req, requestedUserId, requestedStartDate = '', requestedE
   let perUser = [];
   let userOptions = [];
   if (canViewAll) {
-    userOptions = db.prepare('SELECT id AS userId, name, username, role FROM users WHERE active=1 ORDER BY name').all();
+    userOptions = db.prepare("SELECT id AS userId, name, username, role FROM users WHERE active=1 AND auth_source<>'DELEGATE' ORDER BY name").all();
     perUser = db.prepare(`
       SELECT u.id AS userId, u.name, u.username, u.role,
         COUNT(t.id) AS transactionCount,
@@ -708,7 +739,7 @@ function dashboardData(req, requestedUserId, requestedStartDate = '', requestedE
         SUM(CASE WHEN t.status='PENDING' THEN 1 ELSE 0 END) AS pendingCount,
         SUM(CASE WHEN t.status='REJECTED' THEN 1 ELSE 0 END) AS rejectedCount
       FROM users u LEFT JOIN transactions t ON t.created_by=u.id AND t.transaction_date>=? AND t.transaction_date<=?
-      WHERE u.active=1 ${scopeUserId ? 'AND u.id=?' : ''}
+      WHERE u.active=1 AND u.auth_source<>'DELEGATE' ${scopeUserId ? 'AND u.id=?' : ''}
       GROUP BY u.id ORDER BY u.name
     `).all(startDate, endDate, ...(scopeUserId ? [scopeUserId] : []));
     const balances = db.prepare(`SELECT user_id,
@@ -744,6 +775,10 @@ function dashboardData(req, requestedUserId, requestedStartDate = '', requestedE
     rejectedCount: Number(summary.rejected_count),
     transactionCount: Number(summary.transaction_count),
     cashBalance: Number(balanceRow.balance || 0),
+    delegateBalances: scopeUserId && endDate === localToday() ? (() => {
+      const delegatedBalance = allocatedToDelegates(scopeUserId);
+      return { staffBalance: Number(balanceRow.balance || 0) - delegatedBalance, delegatedBalance };
+    })() : null,
     umoOutstanding: Number(umoRow.total || 0),
     recent,
     perUser
@@ -785,7 +820,11 @@ access.register(app, {
 app.post('/api/auth/login', loginLimiter, (req, res, next) => {
   try {
     const user = authenticateCredentials(req.body.username, req.body.password);
-    if (!access.allowLocalUser(user)) throw new AppError('Gunakan AXINDO ID. Login lokal hanya untuk Super User darurat.', 403);
+    if (String(req.body.loginMode || '').toUpperCase() === 'DELEGATE') {
+      if (user.auth_source !== 'DELEGATE' || !findDelegation(user.id)?.staff_active) throw new AppError('Akun delegasi tidak tersedia.', 403);
+    } else if (user.auth_source === 'DELEGATE' || !access.allowLocalUser(user)) {
+      throw new AppError('Gunakan pilihan login yang sesuai dengan akun Anda.', 403);
+    }
     const { rawToken } = createUserSession(user, SESSION_HOURS() * 60 * 60 * 1000);
     audit(user.id, 'LOGIN', 'SESSION', '', '', '', 'Login berhasil');
     setWebSessionCookie(res, rawToken);
@@ -796,6 +835,7 @@ app.post('/api/auth/login', loginLimiter, (req, res, next) => {
 app.post('/api/mobile/auth/login', loginLimiter, (req, res, next) => {
   try {
     const user = authenticateCredentials(req.body.username, req.body.password);
+    if (user.auth_source === 'DELEGATE') throw new AppError('User delegasi masuk melalui versi web Kas Kecil.', 403);
     const deviceName = cleanText(req.body.deviceName || 'Perangkat Android', 120);
     const { rawToken, expiresAt } = createUserSession(user, MOBILE_SESSION_DAYS * 24 * 60 * 60 * 1000);
     audit(user.id, 'LOGIN_MOBILE', 'SESSION', '', '', { deviceName }, `Login Android: ${deviceName}`);
@@ -812,6 +852,7 @@ app.post('/api/mobile/auth/login', loginLimiter, (req, res, next) => {
 app.post('/api/auth/logout', authMiddleware, (req, res, next) => {
   const scope = String(req.body?.scope || 'local').trim().toLowerCase();
   if (!['local', 'axindo'].includes(scope)) return next(new AppError('Pilihan keluar tidak valid.'));
+  if (req.auth.delegation && scope !== 'local') return next(new AppError('User delegasi hanya memiliki sesi lokal.', 403));
   db.prepare('UPDATE sessions SET revoked_at=? WHERE token_hash=?').run(nowIso(), req.auth.sessionHash);
   audit(req.auth.user.id, scope === 'axindo' ? 'LOGOUT_AXINDO' : 'LOGOUT', 'SESSION', '', '', '', scope === 'axindo' ? 'Logout Kas Kecil dan AXINDO Access' : 'Logout Kas Kecil');
   res.clearCookie(COOKIE_NAME, { path: '/' });
@@ -826,11 +867,13 @@ app.post('/api/mobile/auth/logout', authMiddleware, (req, res) => {
 
 app.post('/api/auth/change-password', authMiddleware, (req, res, next) => {
   try {
-    const fullUser = assertLocalPasswordUser(db.prepare('SELECT * FROM users WHERE id=?').get(req.auth.user.id), 'Password AXINDO ID dikelola melalui menu Keamanan di AXINDO Access.');
+    const current = db.prepare('SELECT * FROM users WHERE id=?').get(req.auth.user.id);
+    const fullUser = req.auth.delegation ? current : assertLocalPasswordUser(current, 'Password AXINDO ID dikelola melalui menu Keamanan di AXINDO Access.');
     if (!verifyPassword(String(req.body.oldPassword || ''), fullUser.password_salt, fullUser.password_hash)) throw new AppError('Password lama tidak sesuai.');
     assertPassword(req.body.newPassword);
+    if (req.auth.delegation && String(req.body.newPassword) === String(req.body.oldPassword)) throw new AppError('Password baru harus berbeda dari password lama.');
     const passwordData = hashPassword(req.body.newPassword);
-    db.prepare('UPDATE users SET password_hash=?, password_salt=?, updated_at=? WHERE id=?')
+    db.prepare('UPDATE users SET password_hash=?, password_salt=?, must_change_password=0, updated_at=? WHERE id=?')
       .run(passwordData.hash, passwordData.salt, nowIso(), fullUser.id);
     revokeUserSessions(fullUser.id);
     audit(fullUser.id, 'CHANGE_PASSWORD', 'USER', fullUser.id, '', '', 'Password diubah dan sesi dicabut');
@@ -840,8 +883,11 @@ app.post('/api/auth/change-password', authMiddleware, (req, res, next) => {
 });
 
 app.get('/api/bootstrap', authMiddleware, (req, res) => {
-  const accounts = db.prepare(`SELECT a.*,c.account_number AS coa_number,c.account_name AS coa_name
-    FROM accounts a LEFT JOIN chart_of_accounts c ON c.id=a.coa_id WHERE a.active=1 ORDER BY a.code`).all().map(accountPublic);
+  const delegation = req.auth.delegation;
+  const accounts = delegation && req.auth.user.must_change_password ? [] : db.prepare(`SELECT a.*,c.account_number AS coa_number,c.account_name AS coa_name
+    FROM accounts a LEFT JOIN chart_of_accounts c ON c.id=a.coa_id WHERE a.active=1
+    ${delegation ? "AND a.transaction_scope IN ('KELUAR','BOTH') AND EXISTS (SELECT 1 FROM delegation_accounts da WHERE da.account_id=a.id AND da.delegate_user_id=? AND da.staff_enabled=1)" : ''}
+    ORDER BY a.code`).all(...(delegation ? [req.auth.user.id] : [])).map(accountPublic);
   const openPeriod = getOpenPeriod();
   const approvalCount = hasPermission(req, 'approvals.view')
     ? db.prepare("SELECT COUNT(*) AS total FROM approval_requests WHERE decision='PENDING'").get().total
@@ -861,15 +907,18 @@ app.get('/api/bootstrap', authMiddleware, (req, res) => {
     accounts,
     openPeriod: { periodMonth: openPeriod.period_month, status: openPeriod.status },
     budget: hasPermission(req, 'budgets.view') ? budgetData(openPeriod.period_month) : null,
-    cashBalance: userBalance(req.auth.user.id),
-    approvalCount
+    cashBalance: delegation ? (req.auth.user.must_change_password ? 0 : walletSummary(req.auth.user.id).balance) : userBalance(req.auth.user.id),
+    delegationCanTransact: Boolean(delegation?.can_transact) && !delegation?.staff_paused && !req.auth.user.must_change_password,
+    approvalCount,
+    delegationReviewCount: hasPermission(req, 'delegates.own') ? db.prepare(`SELECT COUNT(*) AS total FROM transactions
+      WHERE created_by=? AND delegate_user_id IS NOT NULL AND status='PENDING' AND delegate_reviewed_at IS NULL`).get(req.auth.user.id).total : 0
   });
 });
 
 app.get('/api/users/options', authMiddleware, (req, res, next) => {
   const allowed = ['dashboard.view_all_users', 'ledger.view_all', 'mutations.view_all', 'reports.export_all', 'approvals.view', 'transfers.create', 'umo.create'].some(code => hasPermission(req, code));
   if (!allowed) return next(new AppError('Anda tidak memiliki akses daftar pengguna.', 403));
-  const users = db.prepare('SELECT id AS userId,name,username,role FROM users WHERE active=1 ORDER BY name').all();
+  const users = db.prepare("SELECT id AS userId,name,username,role FROM users WHERE active=1 AND auth_source<>'DELEGATE' ORDER BY name").all();
   res.json({ users });
 });
 
@@ -886,11 +935,17 @@ app.get('/api/ledger', authMiddleware, (req, res, next) => {
   } catch (error) { next(error); }
 });
 
-app.post('/api/transactions', authMiddleware, requirePermission('transactions.create'), upload.fields([
+app.post('/api/transactions', authMiddleware, (req, res, next) => {
+  if (!req.auth.delegation) return requirePermission('transactions.create')(req, res, next);
+  if (!req.auth.delegation.can_transact || req.auth.delegation.staff_paused) return next(new AppError('Hak input transaksi delegasi sedang dinonaktifkan.', 403));
+  next();
+}, upload.fields([
   { name: 'receipt', maxCount: MAX_TRANSACTION_RECEIPTS },
   { name: 'underlyingDocument', maxCount: 1 }
 ]), async (req, res, next) => {
   try {
+    const actorId = req.auth.user.id;
+    const delegateId = req.auth.delegation ? actorId : null;
     const receiptFiles = req.files?.receipt || [];
     const [receiptFile, ...additionalReceipts] = receiptFiles;
     const underlyingFile = requestFile(req, 'underlyingDocument');
@@ -915,6 +970,7 @@ app.post('/api/transactions', authMiddleware, requirePermission('transactions.cr
     }
 
     if (!['MASUK', 'KELUAR'].includes(typeInput)) throw new AppError('Jenis transaksi tidak valid.');
+    if (delegateId && typeInput !== 'KELUAR') throw new AppError('User delegasi hanya dapat mencatat Kas Keluar.', 403);
     const transactionDate = assertOpenTransactionDate(req.body.transactionDate, 'Tanggal transaksi');
     const amount = toAmount(req.body.amount);
     if (amount <= 0) throw new AppError('Nominal transaksi harus lebih dari nol.');
@@ -934,36 +990,43 @@ app.post('/api/transactions', authMiddleware, requirePermission('transactions.cr
     }
 
     const result = db.transaction(() => {
-      const concurrentReplay = findIdempotentRequest(req.auth.user.id, idempotency);
+      const concurrentReplay = findIdempotentRequest(actorId, idempotency);
       if (concurrentReplay) return { duplicate: true, entityType: concurrentReplay.entity_type, entityId: concurrentReplay.entity_id };
       assertOpenTransactionDate(transactionDate, 'Tanggal transaksi');
       const currentAccount = db.prepare('SELECT * FROM accounts WHERE id=? AND active=1').get(account.id);
       if (!currentAccount || ![typeInput, 'BOTH'].includes(currentAccount.transaction_scope)) throw new AppError('Akun tidak sesuai dengan jenis transaksi.');
+      const delegation = delegateId ? findDelegation(delegateId) : null;
+      if (delegateId && (!delegation?.active || !delegation.staff_active || !delegation.can_transact || delegation.staff_paused || !canUseAccount(delegateId, currentAccount.id))) {
+        throw new AppError('User delegasi tidak memiliki hak untuk akun kas ini.', 403);
+      }
+      if (delegation && walletSummary(delegateId).available < amount) throw new AppError('Saldo tersedia delegasi tidak mencukupi.', 409);
+      const ownerId = delegation?.staff_user_id || actorId;
       if (typeInput === 'KELUAR' && currentAccount.receipt_required && !receiptFile) throw new AppError('Bukti transaksi wajib untuk akun ini.');
       if (typeInput === 'KELUAR' && currentAccount.underlying_required && !underlyingFile) throw new AppError('Underlying document wajib untuk akun ini.');
-      const expenseApproval = typeInput === 'KELUAR'
+      const expenseApproval = !delegation && typeInput === 'KELUAR'
         ? expenseApprovalFor(transactionDate.slice(0, 7), [{ account: currentAccount, amount }]) : null;
-      const status = expenseApproval?.reasons.length ? 'PENDING' : 'APPROVED';
-      if (status === 'APPROVED' && typeInput === 'KELUAR' && userBalance(req.auth.user.id) < amount) {
+      const status = delegation || expenseApproval?.reasons.length ? 'PENDING' : 'APPROVED';
+      if (status === 'APPROVED' && typeInput === 'KELUAR' && staffAvailable(ownerId) < amount) {
         throw new AppError('Saldo kas tidak mencukupi untuk transaksi ini.');
       }
       const transactionId = newId('TRX');
-      const transactionNo = nextDocumentNo('KSK', req.auth.user.id);
+      const transactionNo = nextDocumentNo('KSK', actorId);
       const now = nowIso();
-      db.prepare('INSERT INTO transactions(id,transaction_no,transaction_date,type,account_id,amount,approval_limit_snapshot,description,counterparty,receipt_path,receipt_original_name,receipt_mime,underlying_path,underlying_original_name,underlying_mime,status,created_by,created_at,approved_by,approved_at,additional_receipts_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      db.prepare('INSERT INTO transactions(id,transaction_no,transaction_date,type,account_id,amount,approval_limit_snapshot,description,counterparty,receipt_path,receipt_original_name,receipt_mime,underlying_path,underlying_original_name,underlying_mime,status,created_by,created_at,approved_by,approved_at,additional_receipts_json,delegate_user_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(transactionId, transactionNo, transactionDate, typeInput, currentAccount.id, amount, Number(currentAccount.approval_limit), description,
           cleanText(req.body.counterparty, 150), receiptFile ? receiptFile.filename : '', receiptFile ? safeFileName(receiptFile.originalname) : '',
           receiptFile ? receiptFile.mimetype : '', underlyingFile ? underlyingFile.filename : '',
           underlyingFile ? safeFileName(underlyingFile.originalname) : '', underlyingFile ? underlyingFile.mimetype : '',
-          status, req.auth.user.id, now, status === 'APPROVED' ? req.auth.user.id : null, status === 'APPROVED' ? now : null,
+          status, ownerId, now, status === 'APPROVED' ? actorId : null, status === 'APPROVED' ? now : null,
           additionalReceipts.length ? JSON.stringify(additionalReceipts.map(file => ({
             path: file.filename, name: safeFileName(file.originalname), mime: file.mimetype.toLowerCase()
-          }))) : null);
-      if (status === 'PENDING') createApprovalRequest('TRANSACTION', transactionId, expenseApproval);
-      else postTransactionLedger(db.prepare('SELECT * FROM transactions WHERE id=?').get(transactionId), req.auth.user.id);
-      rememberIdempotentRequest(req.auth.user.id, idempotency, 'TRANSACTION', transactionId);
-      audit(req.auth.user.id, 'CREATE', 'TRANSACTION', transactionId, '',
-        { transactionNo, amount, type: typeInput, status, receiptCount: receiptFiles.length, approvalReasons: expenseApproval?.reasons || [] }, 'Transaksi dibuat');
+          }))) : null, delegateId);
+      if (status === 'PENDING' && !delegation) createApprovalRequest('TRANSACTION', transactionId, expenseApproval);
+      else if (status === 'APPROVED') postTransactionLedger(db.prepare('SELECT * FROM transactions WHERE id=?').get(transactionId), actorId);
+      rememberIdempotentRequest(actorId, idempotency, 'TRANSACTION', transactionId);
+      audit(actorId, delegation ? 'CREATE_DELEGATED_EXPENSE' : 'CREATE', 'TRANSACTION', transactionId, '',
+        { transactionNo, amount, type: typeInput, status, staffId: ownerId, delegateId, receiptCount: receiptFiles.length,
+          approvalReasons: expenseApproval?.reasons || [] }, delegation ? 'Pengeluaran delegasi menunggu persetujuan staf' : 'Transaksi dibuat');
       return { duplicate: false, entityType: 'TRANSACTION', entityId: transactionId };
     })();
 
@@ -996,13 +1059,66 @@ function storedReceipt(receipts, receiptIndex) {
 }
 
 function getAuthorizedTransactionReceipts(req) {
-  const row = db.prepare(`SELECT created_by,receipt_path,receipt_original_name,receipt_mime,additional_receipts_json
+  const row = db.prepare(`SELECT created_by,delegate_user_id,receipt_path,receipt_original_name,receipt_mime,additional_receipts_json
     FROM transactions WHERE id=?`).get(req.params.transactionId);
   if (!row) throw new AppError('Transaksi tidak ditemukan.', 404);
-  const canView = hasPermission(req, 'receipts.view_all') || (hasPermission(req, 'receipts.view_self') && row.created_by === req.auth.user.id);
+  const canView = canViewTransactionReceipt(req, row);
   if (!canView) throw new AppError('Anda tidak memiliki akses ke bukti ini.', 403);
   return transactionReceipts(row);
 }
+
+function canViewTransactionReceipt(req, row) {
+  if (req.auth.delegation) return row.delegate_user_id === req.auth.user.id;
+  return hasPermission(req, 'receipts.view_all') ||
+    (row.created_by === req.auth.user.id && (hasPermission(req, 'receipts.view_self') || Boolean(row.delegate_user_id)));
+}
+
+function readDelegateTransactions({ staffId, delegateId, self = false }) {
+  const rows = db.prepare(`SELECT t.*,a.code AS account_code,a.name AS account_name,cu.name AS created_by_name,au.name AS approved_by_name,
+    (SELECT ar.id FROM approval_requests ar WHERE ar.entity_type='TRANSACTION' AND ar.entity_id=t.id AND ar.decision='PENDING' LIMIT 1) AS approval_id
+    FROM transactions t JOIN accounts a ON a.id=t.account_id JOIN users cu ON cu.id=t.created_by
+    LEFT JOIN users au ON au.id=t.approved_by
+    WHERE t.delegate_user_id IS NOT NULL AND t.${self ? 'delegate_user_id' : 'created_by'}=?
+    ORDER BY (t.status='PENDING' AND t.delegate_reviewed_at IS NULL) DESC,t.created_at DESC,t.id DESC LIMIT 200`).all(self ? delegateId : staffId);
+  return rows.map(row => ({ ...transactionPublic(row), approvalId: self ? '' : (row.approval_id || ''), delegateId: row.delegate_user_id }));
+}
+
+function decideDelegateTransaction(req) {
+  const actor = req.auth.user.id;
+  const { decision, note } = validateDecision(req.body);
+  const result = db.transaction(() => {
+    const tx = db.prepare('SELECT * FROM transactions WHERE id=? AND created_by=? AND delegate_user_id IS NOT NULL')
+      .get(req.params.id, actor);
+    if (!tx) throw new AppError('Transaksi delegasi tidak ditemukan.', 404);
+    if (tx.status !== 'PENDING' || tx.delegate_reviewed_at) throw new AppError('Pengajuan ini sudah diproses oleh staf.', 409);
+    let status = decision;
+    let expenseApproval = null;
+    if (decision === 'APPROVED') {
+      assertOpenTransactionDate(tx.transaction_date, 'Tanggal transaksi delegasi');
+      const account = db.prepare("SELECT * FROM accounts WHERE id=? AND active=1 AND transaction_scope IN ('KELUAR','BOTH')").get(tx.account_id);
+      if (!account || !canUseAccount(tx.delegate_user_id, tx.account_id)) throw new AppError('Akun kas tidak lagi tersedia untuk delegasi ini. Tolak pengajuan atau pulihkan akses akun.', 409);
+      if (walletSummary(tx.delegate_user_id).balance < Number(tx.amount) || userBalance(actor) < Number(tx.amount)) {
+        throw new AppError('Saldo kas delegasi tidak mencukupi.', 409);
+      }
+      expenseApproval = expenseApprovalFor(tx.transaction_date.slice(0, 7), [{ account, amount: Number(tx.amount) }], false, tx.id);
+      if (expenseApproval.reasons.length) status = 'PENDING';
+    }
+    const now = nowIso();
+    db.prepare(`UPDATE transactions SET delegate_reviewed_by=?,delegate_reviewed_at=?,delegate_review_note=?,
+      status=?,approved_by=?,approved_at=?,rejection_reason=? WHERE id=?`)
+      .run(actor, now, note, status, status === 'APPROVED' ? actor : null, status === 'APPROVED' ? now : null, status === 'REJECTED' ? note : '', tx.id);
+    if (status === 'PENDING') createApprovalRequest('TRANSACTION', tx.id, expenseApproval);
+    if (status === 'APPROVED') postTransactionLedger(db.prepare('SELECT * FROM transactions WHERE id=?').get(tx.id), actor);
+    audit(actor, decision === 'APPROVED' ? 'APPROVE_DELEGATE' : 'REJECT_DELEGATE', 'TRANSACTION', tx.id, { status: 'PENDING' },
+      { status, delegateId: tx.delegate_user_id, note, nextApprovalReasons: expenseApproval?.reasons || [] }, 'Persetujuan staf atas transaksi delegasi');
+    return { status, transactionNo: tx.transaction_no, expenseApproval };
+  })();
+  return { ...result, approvalUrl: result.status === 'PENDING' ? pendingApprovalUrl(req, 'TRANSACTION', req.params.id) : '' };
+}
+
+registerDelegations(app, { AppError, authMiddleware, localToday, assertOpenTransactionDate, userBalance, staffAvailable,
+  readDelegateTransactions, decideDelegateTransaction, revokeUserSessions, toAmount, toBoolean, cleanUsername,
+  idempotencyContext, findIdempotentRequest, rememberIdempotentRequest });
 
 app.get('/api/receipts/:transactionId/files', authMiddleware, (req, res, next) => {
   try {
@@ -1020,10 +1136,10 @@ app.get(['/api/receipts/:transactionId', '/api/receipts/:transactionId/:receiptI
 
 app.get('/api/underlying-documents/:transactionId', authMiddleware, (req, res, next) => {
   try {
-    const row = db.prepare(`SELECT id,created_by,underlying_path,underlying_original_name,underlying_mime
+    const row = db.prepare(`SELECT id,created_by,delegate_user_id,underlying_path,underlying_original_name,underlying_mime
       FROM transactions WHERE id=?`).get(req.params.transactionId);
     if (!row || !row.underlying_path) throw new AppError('Underlying document tidak ditemukan.', 404);
-    const canView = hasPermission(req, 'receipts.view_all') || (hasPermission(req, 'receipts.view_self') && row.created_by === req.auth.user.id);
+    const canView = canViewTransactionReceipt(req, row);
     if (!canView) throw new AppError('Anda tidak memiliki akses ke dokumen ini.', 403);
     sendStoredReceipt(res, { path: row.underlying_path, name: row.underlying_original_name, mime: row.underlying_mime });
   } catch (error) { next(error); }
@@ -1134,7 +1250,15 @@ function processApproval(approvalId, approverId, decision, note) {
     if (approval.entity_type === 'TRANSACTION') {
       const tx = db.prepare('SELECT * FROM transactions WHERE id=?').get(approval.entity_id);
       if (!tx || tx.status !== 'PENDING') throw new AppError('Transaksi sudah tidak berstatus Pending.');
-      if (decision === 'APPROVED' && tx.type === 'KELUAR' && userBalance(tx.created_by) < Number(tx.amount)) throw new AppError('Saldo staff tidak mencukupi.');
+      if (tx.delegate_user_id && (!tx.delegate_reviewed_at || tx.created_by === approverId)) {
+        throw new AppError('Approval lanjutan delegasi harus dilakukan oleh penyetuju selain staf induk.', 403);
+      }
+      if (decision === 'APPROVED' && tx.type === 'KELUAR') {
+        const enough = tx.delegate_user_id
+          ? walletSummary(tx.delegate_user_id).balance >= Number(tx.amount) && userBalance(tx.created_by) >= Number(tx.amount)
+          : staffAvailable(tx.created_by) >= Number(tx.amount);
+        if (!enough) throw new AppError('Saldo kas tidak mencukupi.');
+      }
       db.prepare('UPDATE transactions SET status=?,approved_by=?,approved_at=?,rejection_reason=? WHERE id=?')
         .run(decision, decision === 'APPROVED' ? approverId : null, now, decision === 'REJECTED' ? note : '', tx.id);
       if (decision === 'APPROVED') postTransactionLedger(db.prepare('SELECT * FROM transactions WHERE id=?').get(tx.id), approverId);
@@ -1143,7 +1267,7 @@ function processApproval(approvalId, approverId, decision, note) {
       const transfer = db.prepare('SELECT * FROM cash_transfers WHERE id=?').get(approval.entity_id);
       if (!transfer || transfer.status !== 'PENDING') throw new AppError('Transfer sudah tidak berstatus Pending.');
       if (decision === 'APPROVED') {
-        if (userBalance(transfer.sender_user_id) < Number(transfer.amount)) throw new AppError('Saldo pengirim tidak mencukupi.');
+        if (staffAvailable(transfer.sender_user_id) < Number(transfer.amount)) throw new AppError('Saldo pengirim tidak mencukupi.');
         db.prepare("UPDATE cash_transfers SET status='APPROVED',approved_by=?,approved_at=? WHERE id=?").run(approverId, now, transfer.id);
         postLedger({ userId: transfer.sender_user_id, entryDate: transfer.transfer_date, direction: 'OUT', amount: transfer.amount,
           sourceType: 'TRANSFER', sourceId: transfer.id, referenceNo: transfer.transfer_no, description: transfer.description,
@@ -1157,7 +1281,7 @@ function processApproval(approvalId, approverId, decision, note) {
       const umo = db.prepare('SELECT * FROM operational_advances WHERE id=?').get(approval.entity_id);
       if (!umo || umo.status !== 'PENDING') throw new AppError('UMO sudah tidak berstatus Pending.');
       if (decision === 'APPROVED') {
-        if (userBalance(umo.user_id) < Number(umo.advance_amount)) throw new AppError('Saldo staff tidak mencukupi untuk pencairan UMO.');
+        if (staffAvailable(umo.user_id) < Number(umo.advance_amount)) throw new AppError('Saldo staff tidak mencukupi untuk pencairan UMO.');
         db.prepare("UPDATE operational_advances SET status='OPEN',approved_by=?,approved_at=? WHERE id=?").run(approverId, now, umo.id);
         postLedger({ userId: umo.user_id, entryDate: umo.advance_date, direction: 'OUT', amount: umo.advance_amount,
           sourceType: 'UMO_ISSUE', sourceId: umo.id, referenceNo: umo.umo_no, description: umo.purpose, createdBy: approverId });
@@ -1485,7 +1609,7 @@ function queryAccountComparison(req, query = {}) {
     month2Amount: Number(row.month_2),
     difference: Number(row.month_2) - Number(row.month_1)
   }));
-  const users = canViewAll ? db.prepare('SELECT id AS userId,name,username,role FROM users WHERE active=1 ORDER BY name').all() : [];
+  const users = canViewAll ? db.prepare("SELECT id AS userId,name,username,role FROM users WHERE active=1 AND auth_source<>'DELEGATE' ORDER BY name").all() : [];
   return { month1, month2, canViewAll, userId: userId || 'ALL', users, rows };
 }
 
@@ -1506,13 +1630,13 @@ function budgetTargets(budget) {
     .map(row => [row.account_id, row]));
 }
 
-function budgetUsage(periodMonth, openMonth) {
+function budgetUsage(periodMonth, openMonth, excludeTransactionId = '') {
   const { startDate, endDate } = monthBounds(periodMonth);
   const rows = db.prepare(`SELECT account_id,
       SUM(CASE WHEN status='APPROVED' THEN amount ELSE 0 END) AS approved,
       SUM(CASE WHEN status='PENDING' THEN amount ELSE 0 END) AS pending
-    FROM transactions WHERE type='KELUAR' AND status IN ('APPROVED','PENDING') AND transaction_date BETWEEN ? AND ?
-    GROUP BY account_id`).all(startDate, endDate);
+    FROM transactions WHERE type='KELUAR' AND status IN ('APPROVED','PENDING') AND transaction_date BETWEEN ? AND ? AND id<>?
+    GROUP BY account_id`).all(startDate, endDate, excludeTransactionId);
   const usage = new Map(rows.map(row => [row.account_id, { approved: Number(row.approved), pending: Number(row.pending) }]));
   const settlements = db.prepare(`SELECT ua.account_id,SUM(ua.amount) AS pending FROM umo_allocations ua
     JOIN operational_advances u ON u.id=ua.umo_id
@@ -1531,9 +1655,9 @@ function expenseApprovalContext(approval) {
   return approval?.expense_context_json ? JSON.parse(approval.expense_context_json) : null;
 }
 
-function expenseApprovalFor(periodMonth, items, additionalAmount = false) {
+function expenseApprovalFor(periodMonth, items, additionalAmount = false, excludeTransactionId = '') {
   const targets = budgetTargets(effectiveBudget(periodMonth));
-  const usage = targets.size ? budgetUsage(periodMonth, periodMonth) : new Map();
+  const usage = targets.size ? budgetUsage(periodMonth, periodMonth, excludeTransactionId) : new Map();
   const groups = new Map();
   for (const { account, amount } of items) {
     const item = groups.get(account.id) || { account, amount: 0 };
@@ -1733,7 +1857,7 @@ app.post('/api/periods/eom', authMiddleware, requirePermission('periods.close'),
     if (Object.values(pending).some(Boolean)) throw new AppError(`EOM belum dapat dilakukan. Masih ada data pending: transaksi ${pending.transactions}, transfer ${pending.transfers}, UMO ${pending.umo}, koreksi ${pending.corrections}.`);
     const nextMonth = nextPeriodMonth(open.period_month);
     const close = db.transaction(() => {
-      const users = db.prepare('SELECT id FROM users WHERE active=1').all();
+      const users = db.prepare("SELECT id FROM users WHERE active=1 AND auth_source<>'DELEGATE'").all();
       const closing = db.prepare(`SELECT COALESCE(SUM(CASE WHEN direction='IN' THEN amount ELSE -amount END),0) AS total
         FROM ledger_entries WHERE user_id=? AND entry_date<=?`);
       const upsertBalance = db.prepare(`INSERT INTO period_balances(period_id,user_id,opening_balance,closing_balance)
@@ -1773,6 +1897,7 @@ app.post('/api/periods/:periodMonth/reopen', authMiddleware, requireSuperUser, a
     db.prepare('SELECT COUNT(*) AS total FROM transactions WHERE transaction_date BETWEEN ? AND ?').get(bounds.startDate, bounds.endDate).total,
     db.prepare('SELECT COUNT(*) AS total FROM cash_transfers WHERE transfer_date BETWEEN ? AND ?').get(bounds.startDate, bounds.endDate).total,
     db.prepare('SELECT COUNT(*) AS total FROM operational_advances WHERE advance_date BETWEEN ? AND ?').get(bounds.startDate, bounds.endDate).total,
+    db.prepare('SELECT COUNT(*) AS total FROM delegation_movements WHERE movement_date BETWEEN ? AND ?').get(bounds.startDate, bounds.endDate).total,
     db.prepare('SELECT COUNT(*) AS total FROM cash_budgets WHERE period_month=?').get(open.period_month).total
   ].reduce((sum, count) => sum + Number(count), 0);
   if (activity) throw new AppError('Periode baru sudah memiliki aktivitas atau pagu sehingga periode lama tidak aman untuk dibuka kembali.');
@@ -1807,8 +1932,8 @@ app.get('/api/transfers', authMiddleware, (req, res, next) => {
       LEFT JOIN users au ON au.id=tr.approved_by ${canAll ? '' : 'WHERE tr.sender_user_id=? OR tr.recipient_user_id=?'}
       ORDER BY tr.created_at DESC LIMIT 1000`).all(...(canAll ? [] : [req.auth.user.id, req.auth.user.id])).map(transferPublic);
     const recipients = hasPermission(req, 'transfers.create')
-      ? db.prepare("SELECT id AS userId,name,username FROM users WHERE active=1 AND role='STAFF' AND id<>? ORDER BY name").all(req.auth.user.id) : [];
-    res.json({ rows, recipients, balance: userBalance(req.auth.user.id) });
+      ? db.prepare("SELECT id AS userId,name,username FROM users WHERE active=1 AND role='STAFF' AND auth_source<>'DELEGATE' AND id<>? ORDER BY name").all(req.auth.user.id) : [];
+    res.json({ rows, recipients, balance: staffAvailable(req.auth.user.id) });
   } catch (error) { next(error); }
 });
 
@@ -1834,7 +1959,7 @@ app.post('/api/transfers', authMiddleware, requirePermission('transfers.create')
     const result = db.transaction(() => {
       const concurrentReplay = findIdempotentRequest(req.auth.user.id, idempotency);
       if (concurrentReplay) return { duplicate: true, entityType: concurrentReplay.entity_type, entityId: concurrentReplay.entity_id };
-      if (userBalance(req.auth.user.id) < amount) throw new AppError('Saldo kas tidak mencukupi.');
+      if (staffAvailable(req.auth.user.id) < amount) throw new AppError('Saldo kas tidak mencukupi.');
       const id = newId('TRF');
       const transferNo = nextDocumentNo('TRF', req.auth.user.id);
       db.prepare("INSERT INTO cash_transfers(id,transfer_no,transfer_date,sender_user_id,recipient_user_id,amount,description,status,created_by,created_at) VALUES(?,?,?,?,?,?,?,'PENDING',?,?)")
@@ -1891,7 +2016,7 @@ function finalizeUmoSettlement(umo, actorId) {
   const allocations = db.prepare(`SELECT ua.*,a.code AS account_code,a.name AS account_name FROM umo_allocations ua
     JOIN accounts a ON a.id=ua.account_id WHERE ua.umo_id=? AND ua.transaction_id IS NULL`).all(umo.id);
   if (!allocations.length) throw new AppError('Rincian realisasi UMO tidak ditemukan.');
-  if (Number(umo.extra_amount) > 0 && userBalance(umo.user_id) < Number(umo.extra_amount)) throw new AppError('Saldo staff tidak mencukupi untuk selisih UMO.');
+  if (Number(umo.extra_amount) > 0 && staffAvailable(umo.user_id) < Number(umo.extra_amount)) throw new AppError('Saldo staff tidak mencukupi untuk selisih UMO.');
   const now = nowIso();
   const openBounds = monthBounds(getOpenPeriod().period_month);
   const settlementDate = umo.settlement_date || (localToday() > openBounds.endDate ? openBounds.endDate : localToday());
@@ -1937,7 +2062,7 @@ app.get('/api/umo', authMiddleware, (req, res, next) => {
         return map;
       }, {});
     const rows = rawRows.map(row => umoPublic({ ...row, correctionTransactions: correctionTransactionsByUmo[row.id] || [] }));
-    res.json({ rows, balance: userBalance(req.auth.user.id), approvalLimit: Number(getSetting('UMO_APPROVAL_LIMIT', 500000)),
+    res.json({ rows, balance: staffAvailable(req.auth.user.id), approvalLimit: Number(getSetting('UMO_APPROVAL_LIMIT', 500000)),
       dueDays: Number(getSetting('UMO_DUE_DAYS', 3)), canManage: req.auth.user.role === 'SUPER_USER' && hasPermission(req, 'database.manage') });
   } catch (error) { next(error); }
 });
@@ -1968,7 +2093,7 @@ app.post('/api/umo', authMiddleware, requirePermission('umo.create'), (req, res,
     const result = db.transaction(() => {
       const concurrentReplay = findIdempotentRequest(req.auth.user.id, idempotency);
       if (concurrentReplay) return { duplicate: true, entityType: concurrentReplay.entity_type, entityId: concurrentReplay.entity_id };
-      if (userBalance(req.auth.user.id) < amount) throw new AppError('Saldo kas tidak mencukupi.');
+      if (staffAvailable(req.auth.user.id) < amount) throw new AppError('Saldo kas tidak mencukupi.');
       const id = newId('UMO');
       const umoNo = nextDocumentNo('UMO', req.auth.user.id);
       db.prepare('INSERT INTO operational_advances(id,umo_no,advance_date,user_id,bearer_name,purpose,advance_amount,due_date,status,created_by,created_at,approved_by,approved_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
@@ -2028,7 +2153,7 @@ app.post('/api/umo/:umoId/settlement', authMiddleware, upload.single('receipt'),
       assertOpenTransactionDate(settlementDate, 'Tanggal pertanggungjawaban UMO');
       const expenseApproval = expenseApprovalFor(settlementDate.slice(0, 7), normalized, extraAmount > 0);
       const needsApproval = expenseApproval.reasons.length > 0;
-      if (extraAmount > 0 && userBalance(umo.user_id) < extraAmount) throw new AppError('Saldo kas tidak mencukupi untuk selisih realisasi UMO.');
+      if (extraAmount > 0 && staffAvailable(umo.user_id) < extraAmount) throw new AppError('Saldo kas tidak mencukupi untuk selisih realisasi UMO.');
       db.prepare('DELETE FROM umo_allocations WHERE umo_id=? AND transaction_id IS NULL').run(umo.id);
       const insert = db.prepare('INSERT INTO umo_allocations(id,umo_id,account_id,amount,description,created_at) VALUES(?,?,?,?,?,?)');
       normalized.forEach(item => insert.run(newId('UAL'), umo.id, item.account.id, item.amount, item.description, nowIso()));
@@ -2067,13 +2192,16 @@ app.patch('/api/admin/umo/:umoId', authMiddleware, requireSuperUser, asyncRoute(
   const advanceAmount = toAmount(req.body.advanceAmount ?? target.advance_amount);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dueDate) || dueDate < advanceDate) throw new AppError('Batas pertanggungjawaban tidak valid.');
   if (!bearerName || !purpose || advanceAmount <= 0) throw new AppError('Data koreksi UMO belum lengkap atau nominal tidak valid.');
-  const delta = advanceAmount - Number(target.advance_amount);
-  if (target.status === 'OPEN' && delta > 0 && userBalance(target.user_id) < delta) {
-    throw new AppError('Saldo staff tidak mencukupi untuk menambah nominal UMO.');
-  }
   const backupPath = await backupDatabase('before-umo-change');
   const corrected = db.transaction(() => {
+    const current = db.prepare('SELECT * FROM operational_advances WHERE id=?').get(target.id);
+    if (!current || current.status !== target.status || current.advance_amount !== target.advance_amount || current.advance_date !== target.advance_date) {
+      throw new AppError('Data UMO berubah. Muat ulang sebelum mengoreksi.', 409);
+    }
+    assertOpenTransactionDate(advanceDate, 'Tanggal UMO terkoreksi');
     if (target.status === 'OPEN') {
+      const delta = advanceAmount - Number(current.advance_amount);
+      if (delta > 0 && staffAvailable(target.user_id) < delta) throw new AppError('Saldo staff tidak mencukupi untuk menambah nominal UMO.');
       const ledger = db.prepare("SELECT * FROM ledger_entries WHERE source_type='UMO_ISSUE' AND source_id=? AND user_id=?").get(target.id, target.user_id);
       if (!ledger) throw new AppError('Mutasi pencairan UMO tidak ditemukan. Koreksi dibatalkan agar saldo tetap aman.', 409);
       db.prepare(`UPDATE ledger_entries SET entry_date=?,amount=?,description=?
@@ -2224,7 +2352,7 @@ function finalizeCorrection(correction, actorId) {
   if (!original || original.status !== 'APPROVED') throw new AppError('Transaksi asal sudah tidak dapat dikoreksi.');
   if (Boolean(original.cash_effect)) {
     const reverseDirection = original.type === 'MASUK' ? 'OUT' : 'IN';
-    if (reverseDirection === 'OUT' && userBalance(original.created_by) < Number(original.amount)) throw new AppError('Saldo tidak mencukupi untuk membalik transaksi kas masuk.');
+    if (reverseDirection === 'OUT' && staffAvailable(original.created_by) < Number(original.amount)) throw new AppError('Saldo tidak mencukupi untuk membalik transaksi kas masuk.');
     postLedger({ userId: original.created_by, entryDate: localToday(), direction: reverseDirection, amount: original.amount,
       sourceType: 'CORRECTION_REVERSAL', sourceId: correction.id, referenceNo: correction.correction_no,
       description: `Reversal ${original.transaction_no}: ${correction.reason}`, accountId: original.account_id, createdBy: actorId });
@@ -2235,18 +2363,24 @@ function finalizeCorrection(correction, actorId) {
     const account = db.prepare('SELECT * FROM accounts WHERE id=? AND active=1').get(correction.proposed_account_id);
     if (!account) throw new AppError('Akun transaksi pengganti tidak tersedia.');
     if (account.transaction_scope !== 'BOTH' && account.transaction_scope !== correction.proposed_type) throw new AppError('Akun tidak sesuai transaksi pengganti.');
-    if (Boolean(original.cash_effect) && correction.proposed_type === 'KELUAR' && userBalance(original.created_by) < Number(correction.proposed_amount)) throw new AppError('Saldo tidak mencukupi untuk transaksi pengganti.');
+    if (original.delegate_user_id && correction.proposed_type !== 'KELUAR') throw new AppError('Koreksi pengeluaran delegasi hanya dapat diganti dengan Kas Keluar.');
+    if (Boolean(original.cash_effect) && correction.proposed_type === 'KELUAR') {
+      const available = original.delegate_user_id ? walletSummary(original.delegate_user_id).available : staffAvailable(original.created_by);
+      if (available < Number(correction.proposed_amount)) throw new AppError('Saldo tidak mencukupi untuk transaksi pengganti.');
+    }
     replacementId = newId('TRX');
     const replacementNo = nextDocumentNo('KSK', actorId);
     const now = nowIso();
     db.prepare(`INSERT INTO transactions(id,transaction_no,transaction_date,type,account_id,amount,approval_limit_snapshot,description,counterparty,
-      receipt_path,receipt_original_name,receipt_mime,status,created_by,created_at,approved_by,approved_at,corrected_from_id,cash_effect,source_type,source_id,additional_receipts_json)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?, 'APPROVED',?,?,?,?,?,?, 'CORRECTION',?,?)`).run(
+      receipt_path,receipt_original_name,receipt_mime,status,created_by,created_at,approved_by,approved_at,corrected_from_id,cash_effect,source_type,source_id,
+      additional_receipts_json,delegate_user_id,delegate_reviewed_by,delegate_reviewed_at,delegate_review_note)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?, 'APPROVED',?,?,?,?,?,?, 'CORRECTION',?,?,?,?,?,?)`).run(
       replacementId, replacementNo, correction.proposed_date, correction.proposed_type, correction.proposed_account_id,
       correction.proposed_amount, Number(account.approval_limit), correction.proposed_description, correction.proposed_counterparty || '',
       correction.proposed_receipt_path || original.receipt_path || '', correction.proposed_receipt_name || original.receipt_original_name || '',
       correction.proposed_receipt_mime || original.receipt_mime || '', original.created_by, now, actorId, now, original.id,
-      Number(original.cash_effect), correction.id, correction.proposed_receipt_path ? null : (original.additional_receipts_json || null)
+      Number(original.cash_effect), correction.id, correction.proposed_receipt_path ? null : (original.additional_receipts_json || null),
+      original.delegate_user_id, original.delegate_reviewed_by, original.delegate_reviewed_at, original.delegate_review_note
     );
     postTransactionLedger(db.prepare('SELECT * FROM transactions WHERE id=?').get(replacementId), actorId);
   }
@@ -2316,6 +2450,7 @@ app.post('/api/corrections', authMiddleware, requirePermission('corrections.crea
       if (!['MASUK','KELUAR'].includes(proposed.type) || !account || proposed.amount <= 0 || !proposed.description) {
         throw new AppError('Data transaksi pengganti tidak valid.');
       }
+      if (original.delegate_user_id && proposed.type !== 'KELUAR') throw new AppError('Pengeluaran delegasi hanya dapat diganti dengan Kas Keluar.');
     }
 
     const result = db.transaction(() => {
@@ -2344,7 +2479,7 @@ app.post('/api/corrections', authMiddleware, requirePermission('corrections.crea
 // ---------- Super User: users & granular permissions ----------
 
 app.get('/api/admin/users', authMiddleware, requirePermission('users.manage'), (_req, res) => {
-  const users = db.prepare('SELECT * FROM users ORDER BY name').all().map(user => ({
+  const users = db.prepare("SELECT * FROM users WHERE auth_source<>'DELEGATE' ORDER BY name").all().map(user => ({
     ...publicUser(user),
     permissions: getUserPermissions(user.id, user.role)
   }));
@@ -2379,6 +2514,7 @@ app.patch('/api/admin/users/:userId', authMiddleware, requirePermission('users.m
   try {
     const target = db.prepare('SELECT * FROM users WHERE id=?').get(req.params.userId);
     if (!target) throw new AppError('Pengguna tidak ditemukan.', 404);
+    if (target.auth_source === 'DELEGATE') throw new AppError('Kelola user ini melalui menu User Delegasi.', 403);
     const accessManaged = (target.auth_source || 'LOCAL') === 'ACCESS';
     if (accessManaged && ['name', 'username', 'email', 'role', 'password'].some(field => req.body[field] !== undefined)) {
       throw new AppError('Identitas, role, dan password pengguna AXINDO ID dikelola melalui AXINDO Access.', 403);
@@ -2456,7 +2592,7 @@ app.get('/api/admin/access', authMiddleware, requirePermission('permissions.mana
     map[row.user_id][row.permission_code] = Boolean(row.allowed);
     return map;
   }, {});
-  const users = db.prepare('SELECT * FROM users ORDER BY name').all().map(user => ({
+  const users = db.prepare("SELECT * FROM users WHERE auth_source<>'DELEGATE' ORDER BY name").all().map(user => ({
     ...publicUser(user),
     effectivePermissions: getUserPermissions(user.id, user.role),
     overrides: byUser[user.id] || {}
@@ -2468,6 +2604,7 @@ app.put('/api/admin/users/:userId/permissions', authMiddleware, requirePermissio
   try {
     const target = db.prepare('SELECT * FROM users WHERE id=?').get(req.params.userId);
     if (!target) throw new AppError('Pengguna tidak ditemukan.', 404);
+    if (target.auth_source === 'DELEGATE') throw new AppError('Hak user delegasi hanya dapat diatur di menu User Delegasi.', 403);
     if (target.role === 'SUPER_USER') throw new AppError('Super User selalu memiliki seluruh akses agar sistem tidak terkunci.');
     const validCodes = new Set(PERMISSION_CATALOG.map(item => item.code));
     const values = req.body.permissions || {};
@@ -3024,7 +3161,7 @@ app.post('/api/admin/database/clear', authMiddleware, requireSuperUser, asyncRou
 
   const tableOrder = [
     'request_idempotency', 'approval_requests', 'approvals', 'transaction_corrections', 'umo_allocations',
-    'ledger_entries', 'cash_transfers', 'operational_advances', 'transactions', 'sequences',
+    'ledger_entries', 'cash_transfers', 'delegation_movements', 'operational_advances', 'transactions', 'sequences',
     'cash_budget_allocations', 'cash_budgets', 'period_balances', 'accounting_periods', 'audit_logs'
   ];
   const destination = await backupDatabase('before-clear');
@@ -3212,7 +3349,8 @@ app.get('/api/reports/ledger.:format', authMiddleware, asyncRoute(async (req, re
       { header: 'Status', key: 'status', width: 13 },
       { header: 'Pihak Terkait', key: 'counterparty', width: 22 },
       { header: 'Keterangan', key: 'description', width: 38 },
-      { header: 'Dibuat Oleh', key: 'createdByName', width: 20 },
+      { header: 'Pemilik Kas', key: 'createdByName', width: 20 },
+      { header: 'Penginput', key: 'enteredByName', width: 23 },
       { header: 'Disetujui Oleh', key: 'approvedByName', width: 20 }
     ];
     rows.forEach(row => sheet.addRow(row));
@@ -3243,7 +3381,8 @@ app.get('/api/reports/ledger.:format', authMiddleware, asyncRoute(async (req, re
   for (const row of rows) {
     if (doc.y > 535) { doc.addPage(); drawHeader(); }
     const y = doc.y;
-    const values = [row.transactionNo, row.transactionDate, row.type, `${row.accountCode || ''} ${row.accountName || ''}${row.coaNumber ? ` | COA ${row.coaNumber}` : ''}`, `Rp ${Number(row.amount).toLocaleString('id-ID')}`, row.status, row.createdByName, row.description];
+    const values = [row.transactionNo, row.transactionDate, row.type, `${row.accountCode || ''} ${row.accountName || ''}${row.coaNumber ? ` | COA ${row.coaNumber}` : ''}`, `Rp ${Number(row.amount).toLocaleString('id-ID')}`, row.status,
+      row.delegated ? `${row.createdByName} / ${row.enteredByName}` : row.createdByName, row.description];
     values.forEach((value, i) => doc.fontSize(7.5).fillColor('#172033').text(String(value || ''), columns[i], y, { width: (columns[i + 1] || 771) - columns[i] - 5, height: 24, ellipsis: true }));
     doc.moveTo(36, y + 27).lineTo(771, y + 27).strokeColor('#d8e0ea').stroke();
     doc.y = y + 31;

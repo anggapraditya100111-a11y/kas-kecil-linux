@@ -212,8 +212,8 @@ test('reset database dilindungi dan selalu membuat backup historical', () => {
 });
 
 test('aset frontend domain tidak tertahan cache versi lama', () => {
-  assert.match(html, /styles\.css\?v=1\.7\.5/);
-  assert.match(html, /app\.js\?v=1\.7\.5/);
+  assert.match(html, /styles\.css\?v=1\.8\.0/);
+  assert.match(html, /app\.js\?v=1\.8\.0/);
   assert.match(server, /cacheControl: false/);
   assert.match(server, /isShell \? 'no-store' : 'no-cache, must-revalidate'/);
   assert.doesNotMatch(server, /maxAge: process\.env\.NODE_ENV === 'production' \? '1h'/);

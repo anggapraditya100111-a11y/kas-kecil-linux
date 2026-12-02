@@ -2,6 +2,13 @@
 
 Aplikasi kas kecil berbasis web yang dapat dijalankan mandiri pada server Linux menggunakan Docker. Database SQLite, bukti transaksi, dan backup tersimpan di server Anda sendiri.
 
+## Perbaikan web versi 1.8.0
+
+- SPV dan Super User dapat membuat akun lokal User Delegasi, menentukan staf induk, memberi akses akun Kas Keluar, dan menonaktifkan atau mereset login.
+- Staf induk dapat mengatur akun dalam batas izin, menjeda input, memindahkan dana internal, dan meninjau pengeluaran sebelum dibukukan. Pagu dan limit di atas kewenangan staf tetap menggunakan approval lanjutan.
+- User Delegasi wajib mengganti password awal. Menu webnya hanya memuat saldo sendiri, pengeluaran yang diizinkan, dan riwayatnya.
+- Jika harus kembali ke aplikasi lama setelah delegasi dipakai, jangan jalankan versi lama terhadap database yang sudah memiliki aktivitas delegasi. Pertahankan backup versi baru dan rencanakan pemulihan sebelum cutover.
+
 ## Perbaikan versi 1.7.5
 
 - Target bulanan global dan nominal per akun kas berulang sampai diganti. Pengelola dapat memilih periode terbuka atau periode berikutnya sebagai awal perubahan tanpa menimpa periode yang ditutup.

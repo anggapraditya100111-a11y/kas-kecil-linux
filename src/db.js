@@ -69,6 +69,17 @@ function initDatabase() {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS staff_delegations (
+      delegate_user_id TEXT PRIMARY KEY NOT NULL REFERENCES users(id),
+      staff_user_id TEXT NOT NULL REFERENCES users(id),
+      can_transact INTEGER NOT NULL DEFAULT 1 CHECK(can_transact IN (0,1)),
+      staff_paused INTEGER NOT NULL DEFAULT 0 CHECK(staff_paused IN (0,1)),
+      created_by TEXT NOT NULL REFERENCES users(id),
+      created_at TEXT NOT NULL,
+      CHECK(delegate_user_id<>staff_user_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_staff_delegations_owner ON staff_delegations(staff_user_id);
+
     CREATE TABLE IF NOT EXISTS accounts (
       id TEXT PRIMARY KEY,
       code TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -121,6 +132,24 @@ function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(transaction_date DESC);
     CREATE INDEX IF NOT EXISTS idx_transactions_creator ON transactions(created_by);
     CREATE INDEX IF NOT EXISTS idx_transactions_status ON transactions(status);
+
+    CREATE TABLE IF NOT EXISTS delegation_accounts (
+      delegate_user_id TEXT NOT NULL REFERENCES staff_delegations(delegate_user_id),
+      account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+      staff_enabled INTEGER NOT NULL DEFAULT 1 CHECK(staff_enabled IN (0,1)),
+      PRIMARY KEY(delegate_user_id, account_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS delegation_movements (
+      id TEXT PRIMARY KEY NOT NULL,
+      delegate_user_id TEXT NOT NULL REFERENCES staff_delegations(delegate_user_id),
+      direction TEXT NOT NULL CHECK(direction IN ('TOPUP','RETURN')),
+      amount INTEGER NOT NULL CHECK(amount>0),
+      note TEXT NOT NULL,
+      movement_date TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_delegation_movements_user ON delegation_movements(delegate_user_id, created_at);
 
     CREATE TABLE IF NOT EXISTS request_idempotency (
       user_id TEXT NOT NULL,
@@ -384,6 +413,24 @@ function initDatabase() {
   ensureColumn('approval_requests', 'token_ciphertext', 'TEXT');
   ensureColumn('approval_requests', 'expense_context_json', 'TEXT');
   ensureColumn('transactions', 'additional_receipts_json', 'TEXT');
+  ensureColumn('transactions', 'delegate_user_id', 'TEXT REFERENCES staff_delegations(delegate_user_id)');
+  ensureColumn('transactions', 'delegate_reviewed_by', 'TEXT REFERENCES users(id)');
+  ensureColumn('transactions', 'delegate_reviewed_at', 'TEXT');
+  ensureColumn('transactions', 'delegate_review_note', 'TEXT');
+  ensureColumn('users', 'must_change_password', 'INTEGER NOT NULL DEFAULT 0');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_transactions_delegate ON transactions(delegate_user_id,status) WHERE delegate_user_id IS NOT NULL;');
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS delegation_immutable_staff BEFORE UPDATE OF staff_user_id ON staff_delegations
+      WHEN NEW.staff_user_id<>OLD.staff_user_id BEGIN SELECT RAISE(ABORT,'Staf induk delegasi tidak boleh diganti'); END;
+    CREATE TRIGGER IF NOT EXISTS delegate_expense_owner_insert BEFORE INSERT ON transactions
+      WHEN NEW.delegate_user_id IS NOT NULL AND (NEW.type<>'KELUAR' OR NOT EXISTS (
+        SELECT 1 FROM staff_delegations WHERE delegate_user_id=NEW.delegate_user_id AND staff_user_id=NEW.created_by
+      )) BEGIN SELECT RAISE(ABORT,'Pemilik transaksi delegasi tidak valid'); END;
+    CREATE TRIGGER IF NOT EXISTS delegate_expense_owner_update BEFORE UPDATE OF delegate_user_id,created_by,type ON transactions
+      WHEN NEW.delegate_user_id IS NOT NULL AND (NEW.type<>'KELUAR' OR NOT EXISTS (
+        SELECT 1 FROM staff_delegations WHERE delegate_user_id=NEW.delegate_user_id AND staff_user_id=NEW.created_by
+      )) BEGIN SELECT RAISE(ABORT,'Pemilik transaksi delegasi tidak valid'); END;
+  `);
   ensureColumn('operational_advances', 'settlement_date', 'TEXT');
   ensureColumn('cash_budgets', 'allocation_method', "TEXT NOT NULL DEFAULT 'PERCENTAGE'");
   db.exec("CREATE INDEX IF NOT EXISTS idx_expense_budget_usage ON transactions(transaction_date, account_id, status) WHERE type='KELUAR' AND status IN ('APPROVED','PENDING');");
@@ -470,7 +517,7 @@ function ensureAccountingPeriod(actorId = 'SYSTEM') {
   const firstDate = `${periodMonth}-01`;
   db.prepare("INSERT INTO accounting_periods(id,period_month,status,opened_at,opened_by) VALUES(?,?,'OPEN',?,?)")
     .run(periodId, periodMonth, nowIso(), actorId);
-  const users = db.prepare('SELECT id FROM users WHERE active=1').all();
+  const users = db.prepare("SELECT id FROM users WHERE active=1 AND auth_source<>'DELEGATE'").all();
   const balance = db.prepare(`SELECT COALESCE(SUM(CASE WHEN direction='IN' THEN amount ELSE -amount END),0) AS total
     FROM ledger_entries WHERE user_id=? AND entry_date<?`);
   const insert = db.prepare('INSERT INTO period_balances(period_id,user_id,opening_balance) VALUES(?,?,?)');
@@ -580,12 +627,13 @@ function publicUser(user) {
     name: user.name,
     username: user.username,
     email: user.email || '',
-    role: user.role,
+    role: authSource === 'DELEGATE' ? 'DELEGATE' : user.role,
     active: Boolean(user.active),
     hasApprovalPin: Boolean(user.approval_pin_hash),
     lastLogin: user.last_login || '',
     authSource,
-    canChangePassword: authSource === 'LOCAL'
+    canChangePassword: authSource === 'LOCAL' || authSource === 'DELEGATE',
+    mustChangePassword: Boolean(user.must_change_password)
   };
 }
 
@@ -649,6 +697,7 @@ function upsertAccessUser(identity, groups, role) {
 }
 
 function getUserPermissions(userId, role) {
+  if (db.prepare("SELECT 1 FROM users WHERE id=? AND auth_source='DELEGATE'").get(userId)) return ['delegates.self'];
   const overrides = db.prepare('SELECT permission_code, allowed FROM user_permissions WHERE user_id = ?').all(userId);
   return [...effectivePermissions(role, overrides)].sort();
 }
