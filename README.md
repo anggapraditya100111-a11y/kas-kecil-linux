@@ -2,6 +2,10 @@
 
 Aplikasi kas kecil berbasis web yang dapat dijalankan mandiri pada server Linux menggunakan Docker. Database SQLite, bukti transaksi, dan backup tersimpan di server Anda sendiri.
 
+## Perbaikan web versi 1.9.1
+
+- **Akun → Help** memuat panduan dengan pencarian, filter topik, langkah-langkah, dan pintasan ke menu terkait. Petunjuk yang tampil mengikuti role dan hak akses.
+
 ## Perbaikan web versi 1.9.0
 
 - Super User menugaskan SPV dengan checklist staf di **Pengguna → Pemegang Kas**. Data dan pengajuan SPV mengikuti penugasannya.

@@ -113,18 +113,23 @@ async function main() {
   await waitForHealth();
 
   const health = await request('/api/health');
-  assert.equal(health.version, '1.9.0');
+  assert.equal(health.version, '1.9.1');
   const shellResponse = await fetch(`${baseUrl}/`);
   assert.equal(shellResponse.headers.get('cache-control'), 'no-store');
   await shellResponse.text();
-  for (const asset of ['/app.js?v=1.9.0', '/styles.css?v=1.9.0']) {
+  for (const asset of ['/app.js?v=1.9.1', '/help.js?v=1.9.1', '/styles.css?v=1.9.1']) {
     const assetResponse = await fetch(`${baseUrl}${asset}`);
     assert.equal(assetResponse.status, 200);
     assert.equal(assetResponse.headers.get('cache-control'), 'no-cache, must-revalidate');
     await assetResponse.text();
   }
 
+  await request('/api/help', { expected: 401 });
   const admin = await login('admin', 'Admin12345');
+  const adminHelpResponse = await fetch(`${baseUrl}/api/help`, { headers: { Cookie: admin } });
+  assert.equal(adminHelpResponse.status, 200);
+  assert.equal(adminHelpResponse.headers.get('cache-control'), 'private, no-store');
+  assert((await adminHelpResponse.json()).articles.some(topic => topic.id === 'super-penugasan'));
   const mobileAdmin = await mobileLogin('admin', 'Admin12345');
   const mobileBootstrap = await request('/api/bootstrap', { bearer: mobileAdmin });
   assert.equal(mobileBootstrap.user.username, 'admin');
@@ -254,6 +259,9 @@ async function main() {
 
   const staffA = await login('staff.a', 'Staff12345');
   const staffB = await login('staff.b', 'Staff12345');
+  const staffHelp = (await request('/api/help', { cookie: staffA })).articles;
+  assert(staffHelp.some(topic => topic.id === 'lampiran'));
+  assert(staffHelp.every(topic => !['eom', 'super-penugasan', 'approval-keputusan'].includes(topic.id)));
   const accounts = await request('/api/accounts', { cookie: staffA });
   assert.equal(accounts.accounts.length, 2);
   assert.equal(accounts.accounts.find(account => account.accountId === outgoing.accountId).underlyingRequired, true);
@@ -527,6 +535,9 @@ async function main() {
   await assertDownload('/api/reports/account-summary.pdf', admin, /application\/pdf/);
 
   const spv = await login('spv.kas', 'Supervisor12345');
+  const spvHelp = (await request('/api/help', { cookie: spv })).articles;
+  assert(spvHelp.some(topic => topic.id === 'eom'));
+  assert(spvHelp.every(topic => !['lampiran', 'super-backup'].includes(topic.id)));
   await request('/api/transactions', { cookie: spv, method: 'POST', body: {}, expected: 403 });
   const allMutations = await request(`/api/mutations?userId=${staffBResult.userId}`, { cookie: spv });
   assert.equal(allMutations.balance, 2000);
@@ -615,7 +626,7 @@ async function main() {
   assert(auditRows.rows.some(row => row.action === 'CLEAR_DATABASE'));
 
   console.log(JSON.stringify({
-    checks: 'passed', version: '1.9.0', users: 4, publicPinApproval: true, persistentApprovalLink: true,
+    checks: 'passed', version: '1.9.1', users: 4, publicPinApproval: true, persistentApprovalLink: true,
     branding: true, responsiveTheme: true, mutationBalance: true, transferDoubleEntry: true,
     umoNoDoubleCharge: true, umoReceiptPdf: true, correctionReversal: true, accountList: true,
     masterCoa: true, singleCoaPerCashAccount: true, accountSummary: true, accountSummaryExport: true, accountComparison: true, underlyingDocument: true,

@@ -1,5 +1,5 @@
 Kas Kecil untuk Ubuntu dan Linux
-Versi: 1.9.0
+Versi: 1.9.1
 Tanggal: 2026-12-02
 Arsitektur: amd64
 Port default: 8090
@@ -7,6 +7,7 @@ Database: SQLite WAL
 Repository publik: https://github.com/anggapraditya100111-a11y/kas-kecil-linux
 
 Fitur utama:
+- Akun → Help: tutorial langkah demi langkah sesuai role dan izin, dengan pencarian dan filter topik.
 - Mode pagu Gabungan atau Per Pemegang Kas; EOM terpisah untuk setiap pemegang kas.
 - Checklist penugasan SPV membatasi laporan, bukti dan approval; tautan tanpa login meminta PIN sebelum membuka detail.
 - Kas Delegasi: akun lokal terbatas, transfer dana internal dan approval berjenjang

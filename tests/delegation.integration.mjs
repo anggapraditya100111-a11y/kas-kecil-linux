@@ -94,6 +94,7 @@ try {
   await login(config.username, config.password, 'LOCAL', 403);
   await post('/api/mobile/auth/login', '', { username: config.username, password: config.password }, 403);
   const { cookie: temporary } = await login(config.username, config.password, 'DELEGATE');
+  assert.deepEqual((await get('/api/help', temporary)).articles.map(row => row.id), ['delegasi-masuk']);
   const setup = await get('/api/bootstrap', temporary);
   assert.equal(setup.user.role, 'DELEGATE');
   assert.equal(setup.user.mustChangePassword, true);
@@ -104,6 +105,7 @@ try {
   await post('/api/auth/change-password', temporary, { oldPassword: config.password, newPassword });
   await get('/api/bootstrap', temporary, 401);
   const delegate = (await login(config.username, newPassword, 'DELEGATE')).cookie;
+  assert((await get('/api/help', delegate)).articles.some(row => row.id === 'delegasi-input'));
   const delegateBootstrap = await get('/api/bootstrap', delegate);
   assert.deepEqual(delegateBootstrap.permissions, ['delegates.self']);
   assert.deepEqual(delegateBootstrap.accounts.map(row => row.accountId), [allowed]);
@@ -128,6 +130,7 @@ try {
   await tx({ session: staff, accountId: denied, amount: 1600, expect: 400 });
   await patch('/api/delegations/staff/' + delegateId + '/access', staff, { accountIds: [denied], paused: false }, 403);
   await patch('/api/delegations/staff/' + delegateId + '/access', staff, { accountIds: [allowed], paused: true });
+  assert(!(await get('/api/help', delegate)).articles.some(row => row.id === 'delegasi-input'));
   await tx({ session: delegate, accountId: allowed, amount: 100, expect: 403 });
   await patch('/api/delegations/staff/' + delegateId + '/access', staff, { accountIds: [allowed], paused: false });
 

@@ -372,3 +372,33 @@ html[data-theme="dark"] .modal-close { background: #24344b; color: var(--text); 
 .assignment-option + .assignment-option { border-top: 1px solid var(--line); }
 .assignment-option input { width: 20px; height: 20px; padding: 0; flex: 0 0 20px; accent-color: var(--blue); }
 #budget-mode-form { margin-bottom: 16px; }
+
+.help-shell { max-width: 900px; margin-inline: auto; }
+.help-role { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0 0 16px; font-size: .9rem; color: var(--muted); }
+.help-tag { display: inline-block; align-self: start; width: fit-content; padding: 3px 9px; background: var(--surface-soft); color: var(--text); border: 1px solid var(--line); border-radius: 20px; font-size: .875rem; font-weight: 700; }
+.help-search-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+.help-search-field { flex: 1 1 235px; min-width: 0; }
+.help-filter-field { flex: 0 1 180px; min-width: 0; }
+.help-search-form label { color: var(--text); font-size: .875rem; }
+.help-search-form :is(input, select, button) { min-height: 44px; font-size: 1rem; }
+.help-list-heading { margin: 20px 0 4px; font-size: 1.125rem; }
+.help-results-count { margin: 0 0 12px; }
+.help-results { display: grid; gap: 10px; }
+.help-article { overflow: clip; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
+.help-article > summary { padding: 14px 16px; color: var(--text); cursor: pointer; }
+.help-article > summary::marker { color: var(--blue); }
+.help-article > summary:focus-visible { outline: 2px solid var(--blue); outline-offset: -3px; }
+.help-article-head { display: inline-grid; gap: 3px; width: calc(100% - 24px); vertical-align: top; overflow-wrap: anywhere; }
+.help-article-head strong { font-size: 1.0625rem; }
+.help-article-head .muted { font-size: .9375rem; }
+.help-steps { border-top: 1px solid var(--line); padding: 14px 18px; font-size: 1rem; line-height: 1.55; }
+.help-steps ol { margin: 0; padding-inline-start: 1.4em; max-width: 72ch; }
+.help-steps li + li { margin-top: .55em; }
+.help-steps button { margin-top: 14px; }
+.help-empty h4, .help-empty p { margin: 0 0 4px; }
+@media (max-width: 600px) {
+  .help-search-field, .help-filter-field { flex-basis: 100%; }
+  .help-search-form button { flex: 1; }
+  .help-shell > .page-head { align-items: flex-start; }
+  .help-shell > .page-head button { white-space: nowrap; }
+}

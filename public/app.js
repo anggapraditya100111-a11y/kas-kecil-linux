@@ -46,7 +46,8 @@ const pages = [
   { id: 'settings', label: 'Pengaturan', group: 'Super User', any: ['settings.manage'] },
   { id: 'database', label: 'Pemeliharaan Data', group: 'Super User', any: ['database.manage'] },
   { id: 'audit', label: 'Audit Log', group: 'Super User', any: ['audit.view'] },
-  { id: 'profile', label: 'Keamanan Akun', group: 'Akun', always: true }
+  { id: 'profile', label: 'Keamanan Akun', group: 'Akun', always: true },
+  { id: 'help', label: 'Help', group: 'Akun', always: true }
 ];
 
 document.addEventListener('DOMContentLoaded', init);
@@ -513,7 +514,7 @@ async function bootstrap() {
 function has(code) { return state.permissions.has(code); }
 function allowedPage(pageId) {
   if (state.user?.authSource === 'DELEGATE') {
-    if (state.user.mustChangePassword) return pageId === 'profile';
+    if (state.user.mustChangePassword) return pageId === 'profile' || pageId === 'help';
     if (pageId === 'transaction') return state.delegationCanTransact && Boolean(state.accounts.length);
   }
   const page = pages.find(item => item.id === pageId);
@@ -557,7 +558,7 @@ function renderMobileNavigation() {
     dashboard: ['dashboard'],
     mutations: ['mutations'],
     activity: ['activity', 'ledger', 'approval'],
-    profile: ['profile', 'budget', 'account-list', 'account-summary', 'account-comparison', 'users', 'access', 'coa', 'accounts',
+    profile: ['profile', 'help', 'budget', 'account-list', 'account-summary', 'account-comparison', 'users', 'access', 'coa', 'accounts',
       'settings', 'database', 'audit', 'delegate-admin', 'delegate-staff']
   };
   document.querySelectorAll('[data-mobile-page]').forEach(button => {
@@ -625,7 +626,7 @@ async function openPage(pageId) {
     budget: renderBudget, 'account-list': renderAccountList, 'account-summary': renderAccountSummary, 'account-comparison': renderAccountComparison,
     transfers: renderTransfers, umo: renderUmo, corrections: renderCorrections,
     approval: renderApproval, users: renderUsers, access: renderAccess, coa: renderCoa, accounts: renderAccounts, settings: renderSettings,
-    database: renderDatabaseMaintenance, audit: renderAudit, profile: renderProfile,
+    database: renderDatabaseMaintenance, audit: renderAudit, profile: renderProfile, help: renderHelp,
     'delegate-admin': renderDelegateAdmin, 'delegate-staff': renderStaffDelegation, 'delegate-home': renderDelegateHome };
   setLoading(true);
   try { await renderers[pageId](); }
@@ -1908,6 +1909,7 @@ function auditTable(rows) {
 function mobileAccountPanel() {
   const roots = new Set(['dashboard', 'mutations', 'transaction', 'activity', 'profile']);
   const features = pages.filter(page => !page.mobileOnly && !roots.has(page.id) && allowedPage(page.id));
+  features.sort((a, b) => Number(b.id === 'help') - Number(a.id === 'help'));
   return `<section class="mobile-account-panel"><div class="mobile-profile-card"><span class="mobile-profile-avatar">${escapeHtml(String(state.user.name || 'A').charAt(0).toUpperCase())}</span><div><h2>${escapeHtml(state.user.name)}</h2><p>${escapeHtml(roleLabel(state.user.role))}</p></div></div><div class="mobile-account-actions"><button type="button" data-mobile-theme>${document.documentElement.dataset.theme === 'dark' ? 'Mode terang' : 'Mode gelap'}</button><button type="button" data-mobile-logout>Keluar</button></div>${features.length ? `<div class="mobile-section-head"><h3>Fitur Saya</h3></div><div class="mobile-feature-list">${features.map(page => `<button type="button" data-mobile-feature="${escapeHtml(page.id)}"><span class="mobile-feature-icon">${mobileIcon(page.id === 'transfers' ? 'transfer' : page.id === 'umo' ? 'umo' : page.id === 'corrections' ? 'correction' : 'account')}</span><span><strong>${escapeHtml(page.label)}</strong><small>${escapeHtml(page.group)}</small></span><span>›</span></button>`).join('')}</div>` : ''}</section>`;
 }
 

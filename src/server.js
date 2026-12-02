@@ -34,6 +34,7 @@ const {
   localPeriodMonth
 } = require('./db');
 const { ROLE_DEFAULTS } = require('./permissions');
+const { helpTopics } = require('./help');
 const { registerDelegations, findDelegation, walletSummary, allocatedToDelegates, canUseAccount } = require('./delegation');
 const access = require('./access');
 const {
@@ -56,7 +57,7 @@ const {
 } = require('./security');
 
 const PORT = Number(process.env.PORT || 8090);
-const APP_VERSION = '1.9.0';
+const APP_VERSION = '1.9.1';
 const MAX_TRANSACTION_RECEIPTS = 5;
 const APPROVAL_NO_EXPIRY = '9999-12-31T23:59:59.999Z';
 const SERVICE_NAME = process.env.SERVICE_NAME || 'kas-kecil';
@@ -337,7 +338,7 @@ function authMiddleware(req, _res, next) {
     if (!delegation?.staff_active) return next(new AppError('Sesi delegasi tidak tersedia. Hubungi SPV atau Super User.', 401));
     const route = req.path;
     const get = ['GET','HEAD'].includes(req.method);
-    const management = (get && route === '/api/bootstrap') ||
+    const management = (get && ['/api/bootstrap','/api/help'].includes(route)) ||
       (req.method === 'POST' && ['/api/auth/logout','/api/auth/change-password'].includes(route));
     const scoped = (get && (route === '/api/delegations/self' || /^\/api\/(?:receipts|underlying-documents)\//.test(route))) ||
       (req.method === 'POST' && route === '/api/transactions');
@@ -1000,6 +1001,14 @@ app.get('/api/bootstrap', authMiddleware, (req, res) => {
     delegationReviewCount: hasPermission(req, 'delegates.own') ? db.prepare(`SELECT COUNT(*) AS total FROM transactions
       WHERE created_by=? AND delegate_user_id IS NOT NULL AND status='PENDING' AND delegate_reviewed_at IS NULL`).get(req.auth.user.id).total : 0
   });
+});
+
+app.get('/api/help', authMiddleware, (req, res) => {
+  const { delegation, user } = req.auth;
+  const delegateCanTransact = Boolean(delegation?.can_transact) && !delegation?.staff_paused && !user.must_change_password &&
+    Boolean(db.prepare(`SELECT 1 FROM delegation_accounts da JOIN accounts a ON a.id=da.account_id
+      WHERE da.delegate_user_id=? AND da.staff_enabled=1 AND a.active=1 AND a.transaction_scope IN ('KELUAR','BOTH') LIMIT 1`).get(user.id));
+  res.set('Cache-Control', 'private, no-store').json({ articles: helpTopics(req.auth, { delegateCanTransact }) });
 });
 
 app.get('/api/users/options', authMiddleware, (req, res, next) => {
