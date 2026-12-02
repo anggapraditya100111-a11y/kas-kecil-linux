@@ -212,8 +212,8 @@ test('reset database dilindungi dan selalu membuat backup historical', () => {
 });
 
 test('aset frontend domain tidak tertahan cache versi lama', () => {
-  assert.match(html, /styles\.css\?v=1\.8\.0/);
-  assert.match(html, /app\.js\?v=1\.8\.0/);
+  assert.match(html, /styles\.css\?v=1\.8\.1/);
+  assert.match(html, /app\.js\?v=1\.8\.1/);
   assert.match(server, /cacheControl: false/);
   assert.match(server, /isShell \? 'no-store' : 'no-cache, must-revalidate'/);
   assert.doesNotMatch(server, /maxAge: process\.env\.NODE_ENV === 'production' \? '1h'/);
@@ -226,7 +226,10 @@ test('login web mengikuti blueprint AXINDO Access', () => {
   assert.match(client, /sessionStorage/);
   assert.match(server, /same-origin-allow-popups/);
   assert.match(accessSource, /api\/auth\/access\/complete/);
-  assert.match(accessSource, /LOCAL_SUPER_USER_LOGIN_ENABLED/);
+  assert.doesNotMatch(accessSource, /LOCAL_SUPER_USER_LOGIN_ENABLED/);
+  assert.match(html, />Login Personal<\/button>/);
+  assert.doesNotMatch(html, /Super User darurat/);
+  assert.match(client, /Masuk dengan Login Personal/);
   assert.match(server, /Password AXINDO ID dikelola/);
 });
 

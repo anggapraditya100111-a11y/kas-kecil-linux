@@ -2,6 +2,12 @@
 
 Aplikasi kas kecil berbasis web yang dapat dijalankan mandiri pada server Linux menggunakan Docker. Database SQLite, bukti transaksi, dan backup tersimpan di server Anda sendiri.
 
+## Perbaikan web versi 1.8.1
+
+- User Delegasi membuka formulir username/password melalui **Login Personal**.
+- Saat AXINDO Access diaktifkan, Super User masuk via AXINDO ID. Pemasangan mandiri tanpa AXINDO Access tetap dapat memakai login lokal bawaan.
+- Tindakan sensitif memerlukan PIN Approval pribadi Super User yang masuk dengan AXINDO ID, atau password akun lokal pada pemasangan mandiri.
+
 ## Perbaikan web versi 1.8.0
 
 - SPV dan Super User dapat membuat akun lokal User Delegasi, menentukan staf induk, memberi akses akun Kas Keluar, dan menonaktifkan atau mereset login.

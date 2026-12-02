@@ -52,8 +52,7 @@ const pages = [
 document.addEventListener('DOMContentLoaded', init);
 document.getElementById('login-form').addEventListener('submit', login);
 document.getElementById('access-login-button')?.addEventListener('click', startAccessLogin);
-document.getElementById('local-login-toggle')?.addEventListener('click', () => toggleAccountLogin('LOCAL'));
-document.getElementById('delegate-login-toggle')?.addEventListener('click', () => toggleAccountLogin('DELEGATE'));
+document.getElementById('personal-login-toggle').addEventListener('click', togglePersonalLogin);
 document.getElementById('logout-button').addEventListener('click', openLogoutChoices);
 document.getElementById('modal-close').addEventListener('click', closeModal);
 document.getElementById('modal').addEventListener('click', event => { if (event.target.id === 'modal') closeModal(); });
@@ -263,7 +262,6 @@ function isAccessUser(user = state.user) {
 function configureAccessLogin(auth = {}) {
   const enabled = Boolean(auth.accessHandoffEnabled);
   const ready = Boolean(auth.accessHandoffReady);
-  const local = auth.localLoginEnabled !== false;
   document.getElementById('access-login-area')?.classList.toggle('hidden', !enabled);
   const accessButton = document.getElementById('access-login-button');
   if (accessButton) accessButton.disabled = !ready;
@@ -271,29 +269,36 @@ function configureAccessLogin(auth = {}) {
   if (status) status.textContent = ready
     ? `Login aman melalui ${new URL(auth.accessPortalUrl || 'https://akses.axindo.my.id').hostname}.`
     : 'Koneksi AXINDO Access belum aktif pada server.';
-  document.getElementById('local-login-toggle')?.classList.toggle('hidden', !local || !enabled);
-  document.getElementById('local-login-area')?.classList.toggle('hidden', enabled || !local);
-  state.loginMode = 'LOCAL';
-  text('local-login-submit', 'Masuk dengan akun lokal');
-  document.getElementById('delegate-login-toggle')?.setAttribute('aria-expanded', 'false');
+  state.localLoginVisible = !enabled && auth.localLoginEnabled !== false;
+  setLoginFields('LOCAL', state.localLoginVisible);
   const description = document.getElementById('login-description');
   if (description) description.textContent = enabled
-    ? 'Gunakan AXINDO ID atau masuk dengan akun delegasi yang diberikan SPV atau Super User.'
+    ? 'Masuk dengan AXINDO ID. Untuk akun delegasi, pilih Login Personal.'
     : 'Gunakan akun internal yang diberikan Super User.';
 }
 
-function toggleAccountLogin(mode) {
-  const area = document.getElementById('local-login-area');
-  const visible = state.loginMode !== mode || area.classList.contains('hidden');
+function setLoginFields(mode, visible, focus = false) {
+  const personal = mode === 'PERSONAL';
   if (state.loginMode !== mode) {
     document.getElementById('username').value = '';
     document.getElementById('password').value = '';
   }
   state.loginMode = mode;
-  area.classList.toggle('hidden', !visible);
-  text('local-login-submit', mode === 'DELEGATE' ? 'Masuk dengan akun delegasi' : 'Masuk dengan akun lokal');
-  document.getElementById('delegate-login-toggle')?.setAttribute('aria-expanded', String(visible && mode === 'DELEGATE'));
-  if (visible) document.getElementById('username')?.focus();
+  document.getElementById('local-login-area').classList.toggle('hidden', !visible);
+  document.getElementById('username').disabled = !visible;
+  document.getElementById('password').disabled = !visible;
+  document.getElementById('local-login-submit').disabled = !visible;
+  document.getElementById('personal-login-note').classList.toggle('hidden', !personal);
+  text('local-login-submit', personal ? 'Masuk dengan Login Personal' : 'Masuk dengan akun lokal');
+  const toggle = document.getElementById('personal-login-toggle');
+  toggle.setAttribute('aria-expanded', String(visible && personal));
+  toggle.textContent = personal && state.localLoginVisible ? 'Kembali ke akun lokal' : 'Login Personal';
+  if (visible && focus) document.getElementById('username').focus();
+}
+
+function togglePersonalLogin() {
+  if (state.loginMode === 'PERSONAL') setLoginFields('LOCAL', state.localLoginVisible, true);
+  else setLoginFields('PERSONAL', true, true);
 }
 
 function randomAccessChannel() {
@@ -431,7 +436,9 @@ async function startAccessLogin() {
 }
 
 async function login(event) {
-  event.preventDefault(); setLoading(true);
+  event.preventDefault();
+  if (document.getElementById('local-login-submit').disabled) return;
+  setLoading(true);
   try {
     await api('/api/auth/login', { method: 'POST', body: { username: value('username'), password: document.getElementById('password').value, loginMode: state.loginMode } });
     document.getElementById('password').value = '';
@@ -758,14 +765,29 @@ async function runEndOfMonth() {
   catch (error) { toast(error.message, true); } finally { setLoading(false); }
 }
 
-async function reopenPeriod(periodMonth) {
-  const currentPassword = prompt('Masukkan password Super User:');
-  if (!currentPassword) return;
-  const reason = prompt('Alasan membuka kembali periode (wajib):');
-  if (!reason) return;
-  setLoading(true);
-  try { await api(`/api/periods/${encodeURIComponent(periodMonth)}/reopen`, { method: 'POST', body: { currentPassword, reason } }); toast(`Periode ${periodMonth} dibuka kembali.`); await bootstrap(); await renderBudget(periodMonth); }
-  catch (error) { toast(error.message, true); } finally { setLoading(false); }
+function adminVerificationField(id) {
+  const personalPin = isAccessUser();
+  return `<div class="field"><label for="${id}">${personalPin ? 'PIN Approval Super User (8 digit)' : 'Password Super User saat ini'}</label>
+    <input id="${id}" type="password" ${personalPin ? 'inputmode="numeric" pattern="[0-9]{8}" maxlength="8" autocomplete="off"' : 'autocomplete="current-password"'} required></div>`;
+}
+
+function adminVerificationPayload(id) {
+  return { [isAccessUser() ? 'approvalPin' : 'currentPassword']: document.getElementById(id).value };
+}
+
+function reopenPeriod(periodMonth) {
+  openModal(`<h2>Buka kembali periode ${escapeHtml(periodMonth)}</h2><form id="period-reopen-form">
+    ${adminVerificationField('period-reopen-secret')}
+    <div class="field"><label for="period-reopen-reason">Alasan membuka kembali periode</label><textarea id="period-reopen-reason" maxlength="500" required></textarea></div>
+    <button class="btn btn-danger" type="submit">Buka Kembali Periode</button></form>`);
+  document.getElementById('period-reopen-form').addEventListener('submit', async event => {
+    event.preventDefault(); setLoading(true);
+    try {
+      await api(`/api/periods/${encodeURIComponent(periodMonth)}/reopen`, { method: 'POST',
+        body: { ...adminVerificationPayload('period-reopen-secret'), reason: value('period-reopen-reason') } });
+      closeModal(); toast(`Periode ${periodMonth} dibuka kembali.`); await bootstrap(); await renderBudget(periodMonth);
+    } catch (error) { toast(error.message, true); } finally { setLoading(false); }
+  });
 }
 
 function renderTransaction() {
@@ -1162,7 +1184,7 @@ function umoTable(rows) {
 
 function openUmoCorrection(umoId) {
   const row = (state.umoRows || []).find(item => item.umoId === umoId); if (!row) return;
-  openModal(`<h2>Koreksi ${escapeHtml(row.umoNo)}</h2><div class="notice">Koreksi hanya mengubah UMO yang belum direalisasikan. Saldo dan mutasi pencairan akan disesuaikan otomatis.</div><form id="umo-correction-form"><div class="grid-2"><div class="field"><label>Tanggal UMO</label><input id="umo-correction-date" type="date" value="${escapeHtml(row.advanceDate)}" required></div><div class="field"><label>Jatuh tempo</label><input id="umo-correction-due" type="date" value="${escapeHtml(row.dueDate)}" required></div><div class="field"><label>Pembawa/penerima uang</label><input id="umo-correction-bearer" maxlength="120" value="${escapeHtml(row.bearerName)}" required></div><div class="field"><label>Nominal UMO</label><input id="umo-correction-amount" class="money-input" type="text" inputmode="numeric" value="${escapeHtml(formatMoneyInput(row.advanceAmount))}" required></div></div><div class="field"><label>Keperluan</label><textarea id="umo-correction-purpose" maxlength="500" required>${escapeHtml(row.purpose)}</textarea></div><div class="field"><label>Alasan koreksi</label><textarea id="umo-correction-reason" maxlength="500" required></textarea></div><div class="field"><label>Password Super User</label><input id="umo-correction-password" type="password" autocomplete="current-password" required></div><button class="btn btn-primary" type="submit">Backup & Simpan Koreksi</button></form>`);
+  openModal(`<h2>Koreksi ${escapeHtml(row.umoNo)}</h2><div class="notice">Koreksi hanya mengubah UMO yang belum direalisasikan. Saldo dan mutasi pencairan akan disesuaikan otomatis.</div><form id="umo-correction-form"><div class="grid-2"><div class="field"><label>Tanggal UMO</label><input id="umo-correction-date" type="date" value="${escapeHtml(row.advanceDate)}" required></div><div class="field"><label>Jatuh tempo</label><input id="umo-correction-due" type="date" value="${escapeHtml(row.dueDate)}" required></div><div class="field"><label>Pembawa/penerima uang</label><input id="umo-correction-bearer" maxlength="120" value="${escapeHtml(row.bearerName)}" required></div><div class="field"><label>Nominal UMO</label><input id="umo-correction-amount" class="money-input" type="text" inputmode="numeric" value="${escapeHtml(formatMoneyInput(row.advanceAmount))}" required></div></div><div class="field"><label>Keperluan</label><textarea id="umo-correction-purpose" maxlength="500" required>${escapeHtml(row.purpose)}</textarea></div><div class="field"><label>Alasan koreksi</label><textarea id="umo-correction-reason" maxlength="500" required></textarea></div>${adminVerificationField('umo-correction-password')}<button class="btn btn-primary" type="submit">Backup & Simpan Koreksi</button></form>`);
   document.getElementById('umo-correction-form').addEventListener('submit', event => submitUmoCorrection(event, umoId));
 }
 
@@ -1172,7 +1194,7 @@ async function submitUmoCorrection(event, umoId) {
     const result = await api(`/api/admin/umo/${encodeURIComponent(umoId)}`, { method: 'PATCH', body: {
       advanceDate: value('umo-correction-date'), dueDate: value('umo-correction-due'), bearerName: value('umo-correction-bearer'),
       advanceAmount: parseMoney(value('umo-correction-amount')), purpose: value('umo-correction-purpose'),
-      reason: value('umo-correction-reason'), currentPassword: value('umo-correction-password')
+      reason: value('umo-correction-reason'), ...adminVerificationPayload('umo-correction-password')
     } });
     closeModal(); toast(`UMO berhasil dikoreksi. Backup: ${result.backupFileName}`); await renderUmo();
   } catch (error) { toast(error.message, true); } finally { setLoading(false); }
@@ -1180,7 +1202,7 @@ async function submitUmoCorrection(event, umoId) {
 
 function openUmoDelete(umoId) {
   const row = (state.umoRows || []).find(item => item.umoId === umoId); if (!row) return;
-  openModal(`<h2>Hapus ${escapeHtml(row.umoNo)}</h2><div class="notice warn"><strong>Perhatian:</strong> UMO akan dihapus permanen bersama mutasi pencairannya. Database dibackup otomatis sebelum proses.</div><form id="umo-delete-form"><div class="field"><label>Alasan penghapusan</label><textarea id="umo-delete-reason" maxlength="500" required></textarea></div><div class="grid-2"><div class="field"><label>Password Super User</label><input id="umo-delete-password" type="password" autocomplete="current-password" required></div><div class="field"><label>Ketik HAPUS UMO</label><input id="umo-delete-confirmation" autocomplete="off" required></div></div><button class="btn btn-danger" type="submit">Backup & Hapus Permanen</button></form>`);
+  openModal(`<h2>Hapus ${escapeHtml(row.umoNo)}</h2><div class="notice warn"><strong>Perhatian:</strong> UMO akan dihapus permanen bersama mutasi pencairannya. Database dibackup otomatis sebelum proses.</div><form id="umo-delete-form"><div class="field"><label>Alasan penghapusan</label><textarea id="umo-delete-reason" maxlength="500" required></textarea></div><div class="grid-2">${adminVerificationField('umo-delete-password')}<div class="field"><label>Ketik HAPUS UMO</label><input id="umo-delete-confirmation" autocomplete="off" required></div></div><button class="btn btn-danger" type="submit">Backup & Hapus Permanen</button></form>`);
   document.getElementById('umo-delete-form').addEventListener('submit', event => deleteUmo(event, umoId));
 }
 
@@ -1191,7 +1213,7 @@ async function deleteUmo(event, umoId) {
   setLoading(true);
   try {
     const result = await api(`/api/admin/umo/${encodeURIComponent(umoId)}`, { method: 'DELETE', body: {
-      reason: value('umo-delete-reason'), currentPassword: value('umo-delete-password'), confirmation: value('umo-delete-confirmation')
+      reason: value('umo-delete-reason'), ...adminVerificationPayload('umo-delete-password'), confirmation: value('umo-delete-confirmation')
     } });
     closeModal(); toast(`${result.umoNo} dihapus. Backup: ${result.backupFileName}`); await renderUmo();
   } catch (error) { toast(error.message, true); } finally { setLoading(false); }
@@ -1392,10 +1414,10 @@ async function renderUsers() {
   const data = await api('/api/admin/users');
   const accessEnabled = Boolean(state.config?.auth?.accessHandoffEnabled);
   document.getElementById('page').innerHTML = `
-    <div class="page-head"><div><h2>Pengguna</h2><p>${accessEnabled ? 'Staff dan SPV dikelola melalui AXINDO Access. Akun lokal hanya untuk Super User darurat.' : 'Buat akun dan tentukan role dasar. Izin detail diatur dari menu Hak Akses.'}</p></div></div>
-    <div class="section-grid"><div class="card"><h3>${accessEnabled ? 'Tambah Super User darurat' : 'Tambah pengguna'}</h3><form id="user-form"><div class="field"><label>Nama</label><input id="new-name" required></div><div class="field"><label>Username</label><input id="new-username" required></div><div class="field"><label>Email AXINDO ID</label><input id="new-email" type="email" placeholder="nama@axindo-network.id"></div><div class="field"><label>Password awal</label><input id="new-password" type="password" minlength="8" required></div><div class="field"><label>Role dasar</label><select id="new-role">${accessEnabled ? '<option value="SUPER_USER">Super User</option>' : '<option value="STAFF">Staff</option><option value="SPV">Supervisor</option><option value="SUPER_USER">Super User</option>'}</select></div><button class="btn btn-primary" type="submit">Simpan pengguna</button></form>${accessEnabled ? '<div class="notice"><strong>Penautan data lama:</strong> isi email AXINDO ID pada pengguna lokal lama. Saat login AXINDO ID pertama, akun akan ditautkan ke user yang sama sehingga riwayat transaksi tidak berpindah.</div>' : ''}</div>
+    <div class="page-head"><div><h2>Pengguna</h2><p>${accessEnabled ? 'Akun internal serta role dikelola melalui AXINDO Access. Untuk akun pegawai lokal, gunakan menu User Delegasi.' : 'Buat akun dan tentukan role dasar. Izin detail diatur dari menu Hak Akses.'}</p></div></div>
+    <div class="section-grid"><div class="card">${accessEnabled ? `<h3>AXINDO Access</h3><div class="notice"><strong>Penautan data lama:</strong> isi email AXINDO ID pada pengguna lokal lama. Saat login AXINDO ID pertama, akun akan ditautkan ke user yang sama sehingga riwayat transaksi tidak berpindah.</div>` : `<h3>Tambah pengguna</h3><form id="user-form"><div class="field"><label>Nama</label><input id="new-name" required></div><div class="field"><label>Username</label><input id="new-username" required></div><div class="field"><label>Email AXINDO ID</label><input id="new-email" type="email" placeholder="nama@axindo-network.id"></div><div class="field"><label>Password awal</label><input id="new-password" type="password" minlength="8" required></div><div class="field"><label>Role dasar</label><select id="new-role"><option value="STAFF">Staff</option><option value="SPV">Supervisor</option><option value="SUPER_USER">Super User</option></select></div><button class="btn btn-primary" type="submit">Simpan pengguna</button></form>`}</div>
     <div class="card"><h3>Daftar pengguna</h3>${userTable(data.users)}</div></div>`;
-  document.getElementById('user-form').addEventListener('submit', createUser);
+  document.getElementById('user-form')?.addEventListener('submit', createUser);
   document.querySelectorAll('[data-user-role]').forEach(select => select.addEventListener('change', () => updateUser(select.dataset.userRole, { role: select.value })));
   document.querySelectorAll('[data-user-active]').forEach(button => button.addEventListener('click', () => updateUser(button.dataset.userActive, { active: button.dataset.nextActive === 'true' })));
   document.querySelectorAll('[data-user-password]').forEach(button => button.addEventListener('click', () => {
@@ -1403,6 +1425,9 @@ async function renderUsers() {
     if (password) updateUser(button.dataset.userPassword, { password });
   }));
   document.querySelectorAll('[data-user-pin]').forEach(button => button.addEventListener('click', () => {
+    if (isAccessUser() && button.dataset.userRoleForPin === 'SUPER_USER' && state.user.hasApprovalPin) {
+      return openSuperUserPinChange(button.dataset.userPin);
+    }
     const pin = prompt('Masukkan PIN approval unik sebanyak 8 digit:');
     if (pin) setUserApprovalPin(button.dataset.userPin, pin);
   }));
@@ -1415,14 +1440,30 @@ async function renderUsers() {
 function userTable(users) {
   return `<div class="table-wrap"><table><thead><tr><th>Nama</th><th>Username / Email</th><th>Sumber</th><th>Role</th><th>PIN Approval</th><th>Status</th><th>Aksi</th></tr></thead><tbody>${users.map(user => {
     const managed = user.authSource === 'ACCESS';
-    return `<tr><td><strong>${escapeHtml(user.name)}</strong></td><td>${escapeHtml(user.username)}<br><span class="muted">${escapeHtml(user.email || 'Email belum diisi')}</span></td><td>${managed ? 'AXINDO ID' : 'Lokal'}</td><td><select data-user-role="${escapeHtml(user.userId)}" ${managed ? 'disabled title="Role dikelola melalui AXINDO Access"' : ''}><option value="STAFF" ${user.role === 'STAFF' ? 'selected' : ''}>Staff</option><option value="SPV" ${user.role === 'SPV' ? 'selected' : ''}>Supervisor</option><option value="SUPER_USER" ${user.role === 'SUPER_USER' ? 'selected' : ''}>Super User</option></select></td><td>${(user.permissions || []).includes('approvals.decide') ? `<button class="btn btn-sm" data-user-pin="${escapeHtml(user.userId)}">${user.hasApprovalPin ? 'Reset PIN' : 'Buat PIN'}</button>` : '-'}</td><td>${statusHtml(user.active ? 'ACTIVE' : 'INACTIVE')}</td><td><div class="actions">${managed ? '' : `<button class="btn btn-sm" data-user-email="${escapeHtml(user.userId)}" data-current-email="${escapeHtml(user.email || '')}">Atur email AXINDO ID</button><button class="btn btn-sm" data-user-password="${escapeHtml(user.userId)}">Reset password</button>`}<button class="btn btn-sm" data-user-active="${escapeHtml(user.userId)}" data-next-active="${!user.active}" ${user.userId === state.user.userId ? 'disabled' : ''}>${user.active ? 'Nonaktifkan' : 'Aktifkan'}</button></div></td></tr>`;
+    return `<tr><td><strong>${escapeHtml(user.name)}</strong></td><td>${escapeHtml(user.username)}<br><span class="muted">${escapeHtml(user.email || 'Email belum diisi')}</span></td><td>${managed ? 'AXINDO ID' : 'Lokal'}</td><td><select data-user-role="${escapeHtml(user.userId)}" ${managed ? 'disabled title="Role dikelola melalui AXINDO Access"' : ''}><option value="STAFF" ${user.role === 'STAFF' ? 'selected' : ''}>Staff</option><option value="SPV" ${user.role === 'SPV' ? 'selected' : ''}>Supervisor</option><option value="SUPER_USER" ${user.role === 'SUPER_USER' ? 'selected' : ''}>Super User</option></select></td><td>${(user.permissions || []).includes('approvals.decide') ? `<button class="btn btn-sm" data-user-pin="${escapeHtml(user.userId)}" data-user-role-for-pin="${escapeHtml(user.role)}">${user.hasApprovalPin ? 'Reset PIN' : 'Buat PIN'}</button>` : '-'}</td><td>${statusHtml(user.active ? 'ACTIVE' : 'INACTIVE')}</td><td><div class="actions">${managed ? '' : `<button class="btn btn-sm" data-user-email="${escapeHtml(user.userId)}" data-current-email="${escapeHtml(user.email || '')}">Atur email AXINDO ID</button><button class="btn btn-sm" data-user-password="${escapeHtml(user.userId)}">Reset password</button>`}<button class="btn btn-sm" data-user-active="${escapeHtml(user.userId)}" data-next-active="${!user.active}" ${user.userId === state.user.userId ? 'disabled' : ''}>${user.active ? 'Nonaktifkan' : 'Aktifkan'}</button></div></td></tr>`;
   }).join('')}</tbody></table></div>`;
 }
 
-async function setUserApprovalPin(userId, pin) {
+function openSuperUserPinChange(userId) {
+  openModal(`<h2>Atur PIN Approval</h2><form id="super-user-pin-form">
+    ${adminVerificationField('super-user-old-pin')}
+    <div class="field"><label for="super-user-new-pin">PIN baru (8 digit)</label><input id="super-user-new-pin" type="password" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" autocomplete="off" required></div>
+    <button class="btn btn-primary" type="submit">Simpan PIN</button></form>`);
+  document.getElementById('super-user-pin-form').addEventListener('submit', event => {
+    event.preventDefault();
+    setUserApprovalPin(userId, value('super-user-new-pin'), adminVerificationPayload('super-user-old-pin'));
+  });
+}
+
+async function setUserApprovalPin(userId, pin, verification = {}) {
   if (!/^\d{8}$/.test(String(pin))) return toast('PIN harus tepat 8 digit angka.', true);
   setLoading(true);
-  try { await api(`/api/admin/users/${encodeURIComponent(userId)}/approval-pin`, { method: 'PUT', body: { pin } }); toast('PIN approval berhasil disimpan.'); await renderUsers(); }
+  try {
+    await api(`/api/admin/users/${encodeURIComponent(userId)}/approval-pin`, { method: 'PUT', body: { pin, ...verification } });
+    closeModal(); toast('PIN approval berhasil disimpan.');
+    if (userId === state.user.userId) await bootstrap();
+    await renderUsers();
+  }
   catch (error) { toast(error.message, true); } finally { setLoading(false); }
 }
 
@@ -1682,15 +1723,16 @@ async function renderDatabaseMaintenance() {
   const data = await api('/api/admin/database/backups');
   document.getElementById('page').innerHTML = `
     <div class="page-head"><div><h2>Pemeliharaan Data</h2><p>Backup, riwayat arsip, dan reset data transaksi khusus Super User.</p></div><button id="create-backup" class="btn btn-ghost">Buat backup sekarang</button></div>
+    ${isAccessUser() && !state.user.hasApprovalPin ? '<div class="notice warn">Atur PIN Approval akun Anda di menu Pengguna untuk menjalankan tindakan yang memerlukan verifikasi Super User.</div>' : ''}
     <div class="card"><h3>Export & Restore Data Lengkap</h3>
       <div class="notice">Paket <strong>.kkbackup</strong> terenkripsi memuat database, pengguna dan password, konfigurasi keamanan, pengaturan, audit log, logo, bukti transaksi, serta underlying document. Simpan password backup secara terpisah.</div>
       <div class="section-grid"><form id="full-backup-export-form"><h3>Export untuk Pemindahan Server</h3>
-        <div class="field"><label>Password Super User saat ini</label><input id="full-export-current-password" type="password" autocomplete="current-password" required></div>
+        ${adminVerificationField('full-export-current-password')}
         <div class="field"><label>Password enkripsi backup (minimal 8 karakter)</label><input id="full-export-backup-password" type="password" autocomplete="new-password" minlength="8" required></div>
         <button class="btn btn-primary" type="submit">Export Data Lengkap</button></form>
       <form id="full-backup-restore-form"><h3>Restore di Server</h3>
         <div class="field"><label>File .kkbackup</label><input id="full-restore-file" type="file" accept=".kkbackup,application/octet-stream" required></div>
-        <div class="grid-2"><div class="field"><label>Password Super User saat ini</label><input id="full-restore-current-password" type="password" autocomplete="current-password" required></div>
+        <div class="grid-2">${adminVerificationField('full-restore-current-password')}
         <div class="field"><label>Password backup</label><input id="full-restore-backup-password" type="password" required></div></div>
         <div class="field"><label>Ketik PULIHKAN SELURUH DATA</label><input id="full-restore-confirmation" autocomplete="off" required></div>
         <button class="btn btn-danger" type="submit">Backup Kondisi Saat Ini & Restore</button></form></div>
@@ -1698,7 +1740,7 @@ async function renderDatabaseMaintenance() {
     <div class="card danger-zone"><h3>Reset Data Transaksi</h3>
       <div class="notice warn"><strong>Perhatian:</strong> transaksi, mutasi, transfer, UMO, koreksi, approval, nomor urut, dan audit log akan dikosongkan. Pengguna, akun, hak akses, logo, pengaturan, serta file bukti tetap dipertahankan. Database lama otomatis diarsipkan sebelum reset.</div>
       <form id="database-clear-form">
-        <div class="grid-2"><div class="field"><label>Password Super User saat ini</label><input id="database-password" type="password" autocomplete="current-password" required></div>
+        <div class="grid-2">${adminVerificationField('database-password')}
         <div class="field"><label>Ketik HAPUS DATA TRANSAKSI</label><input id="database-confirmation" autocomplete="off" required></div></div>
         <button class="btn btn-danger" type="submit">Backup dan Reset Data Transaksi</button>
       </form><div id="database-clear-result"></div>
@@ -1715,7 +1757,7 @@ async function exportFullBackup(event) {
   event.preventDefault(); setLoading(true);
   try {
     const result = await apiBlob('/api/admin/full-backup/export', { method: 'POST', body: {
-      currentPassword: value('full-export-current-password'), backupPassword: value('full-export-backup-password')
+      ...adminVerificationPayload('full-export-current-password'), backupPassword: value('full-export-backup-password')
     } });
     const match = result.disposition.match(/filename="?([^";]+)"?/i);
     downloadBlob(result.blob, match ? match[1] : 'Kas_Kecil_Lengkap.kkbackup');
@@ -1730,7 +1772,7 @@ async function restoreFullBackup(event) {
   if (!confirm('Seluruh data server ini akan diganti oleh isi backup. Backup kondisi saat ini akan dibuat terlebih dahulu. Lanjutkan?')) return;
   const form = new FormData();
   form.set('backupFile', document.getElementById('full-restore-file').files[0]);
-  form.set('currentPassword', value('full-restore-current-password'));
+  for (const [key, secret] of Object.entries(adminVerificationPayload('full-restore-current-password'))) form.set(key, secret);
   form.set('backupPassword', value('full-restore-backup-password'));
   form.set('confirmation', confirmation);
   setLoading(true);
@@ -1774,7 +1816,7 @@ async function clearDatabase(event) {
   if (!window.confirm('Data transaksi aktif akan dikosongkan setelah backup dibuat. Lanjutkan reset?')) return;
   setLoading(true);
   try {
-    const result = await api('/api/admin/database/clear', { method: 'POST', body: { currentPassword: value('database-password'), confirmation } });
+    const result = await api('/api/admin/database/clear', { method: 'POST', body: { ...adminVerificationPayload('database-password'), confirmation } });
     await bootstrap();
     await renderDatabaseMaintenance();
     const target = document.getElementById('database-clear-result');
@@ -1839,7 +1881,7 @@ async function changePassword(event) {
     const delegated = has('delegates.self');
     await api('/api/auth/change-password', { method: 'POST', body: { oldPassword: document.getElementById('old-password').value, newPassword } });
     showLogin();
-    if (delegated) toggleAccountLogin('DELEGATE');
+    if (delegated) setLoginFields('PERSONAL', true, true);
     toast('Password berhasil diubah. Silakan login kembali.');
   }
   catch (error) { toast(error.message, true); } finally { setLoading(false); }

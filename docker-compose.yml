@@ -5,7 +5,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: kas-kecil:1.8.0
+    image: kas-kecil:1.8.1
     container_name: kas-kecil
     restart: unless-stopped
     ports:
@@ -28,7 +28,6 @@ services:
       ACCESS_HANDOFF_ENABLED: "${ACCESS_HANDOFF_ENABLED:-false}"
       ACCESS_PORTAL_URL: "${ACCESS_PORTAL_URL:-https://akses.axindo.my.id}"
       ACCESS_PORTAL_INTERNAL_URL: "${ACCESS_PORTAL_INTERNAL_URL:-http://host.docker.internal:8096}"
-      LOCAL_SUPER_USER_LOGIN_ENABLED: "${LOCAL_SUPER_USER_LOGIN_ENABLED:-true}"
       DATA_DIR: /app/data
       UPLOAD_DIR: /app/uploads
       BACKUP_DIR: /app/backups

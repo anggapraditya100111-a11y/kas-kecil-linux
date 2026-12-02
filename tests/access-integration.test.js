@@ -77,5 +77,7 @@ test('AXINDO ID baru dibuat sebagai pengguna ACCESS dan login lokal dibatasi', (
   assert.equal(created.authSource, 'ACCESS');
   assert.equal(created.role, 'STAFF');
   assert.equal(access.allowLocalUser(db.prepare("SELECT * FROM users WHERE username='new.staff'").get()), false);
-  assert.equal(access.allowLocalUser(db.prepare("SELECT * FROM users WHERE role='SUPER_USER'").get()), true);
+  assert.equal(access.allowLocalUser(db.prepare("SELECT * FROM users WHERE role='SUPER_USER'").get()), false);
+  assert.equal(access.publicAuth().personalLoginEnabled, true);
+  assert.equal(access.publicAuth().localLoginEnabled, false);
 });

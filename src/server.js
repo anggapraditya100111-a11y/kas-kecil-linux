@@ -54,7 +54,7 @@ const {
 } = require('./security');
 
 const PORT = Number(process.env.PORT || 8090);
-const APP_VERSION = '1.8.0';
+const APP_VERSION = '1.8.1';
 const MAX_TRANSACTION_RECEIPTS = 5;
 const APPROVAL_NO_EXPIRY = '9999-12-31T23:59:59.999Z';
 const SERVICE_NAME = process.env.SERVICE_NAME || 'kas-kecil';
@@ -271,6 +271,10 @@ function authMiddleware(req, _res, next) {
   if (!session || session.revoked_at || !session.active || session.expires_at < nowIso()) {
     return next(new AppError('Sesi berakhir. Silakan login kembali.', 401));
   }
+  if (access.enabled && session.role === 'SUPER_USER' &&
+      (session.user_auth_source !== 'ACCESS' || session.session_auth_source !== 'ACCESS')) {
+    return next(new AppError('Akun Super User harus masuk melalui AXINDO Access.', 401));
+  }
   if (Date.now() - new Date(session.last_seen_at).getTime() > 5 * 60 * 1000) {
     db.prepare('UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?').run(nowIso(), session.token_hash);
   }
@@ -305,7 +309,7 @@ function authMiddleware(req, _res, next) {
   if (!delegation && (user.role === 'STAFF' || db.prepare('SELECT 1 FROM staff_delegations WHERE staff_user_id=? LIMIT 1').get(user.id))) {
     permissions.add('delegates.own');
   }
-  req.auth = { user, permissions, delegation, sessionHash: session.token_hash };
+  req.auth = { user, permissions, delegation, sessionHash: session.token_hash, sessionCreatedAt: session.created_at };
   next();
 }
 
@@ -322,6 +326,16 @@ function requireSuperUser(req, _res, next) {
   }
   next();
 }
+
+const superUserVerificationLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  limit: 5,
+  keyGenerator: req => req.auth.user.id,
+  skipSuccessfulRequests: true,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { error: 'Terlalu banyak percobaan verifikasi admin. Tunggu hingga 10 menit lalu coba lagi.' }
+});
 
 function hasPermission(req, code) {
   return req.auth.permissions.has(code);
@@ -341,7 +355,7 @@ function setWebSessionCookie(res, rawToken) {
   });
 }
 
-function assertLocalPasswordUser(user, message = 'Gunakan login Super User darurat untuk tindakan yang memerlukan password lokal.') {
+function assertLocalPasswordUser(user, message = 'Password lokal tidak tersedia untuk akun AXINDO ID.') {
   if (!user || (user.auth_source || 'LOCAL') !== 'LOCAL') throw new AppError(message, 403);
   return user;
 }
@@ -820,7 +834,8 @@ access.register(app, {
 app.post('/api/auth/login', loginLimiter, (req, res, next) => {
   try {
     const user = authenticateCredentials(req.body.username, req.body.password);
-    if (String(req.body.loginMode || '').toUpperCase() === 'DELEGATE') {
+    const mode = String(req.body.loginMode || 'LOCAL').toUpperCase();
+    if (mode === 'PERSONAL' || mode === 'DELEGATE') {
       if (user.auth_source !== 'DELEGATE' || !findDelegation(user.id)?.staff_active) throw new AppError('Akun delegasi tidak tersedia.', 403);
     } else if (user.auth_source === 'DELEGATE' || !access.allowLocalUser(user)) {
       throw new AppError('Gunakan pilihan login yang sesuai dengan akun Anda.', 403);
@@ -836,6 +851,7 @@ app.post('/api/mobile/auth/login', loginLimiter, (req, res, next) => {
   try {
     const user = authenticateCredentials(req.body.username, req.body.password);
     if (user.auth_source === 'DELEGATE') throw new AppError('User delegasi masuk melalui versi web Kas Kecil.', 403);
+    if (access.enabled && user.role === 'SUPER_USER') throw new AppError('Akun Super User harus masuk melalui AXINDO Access di versi web.', 403);
     const deviceName = cleanText(req.body.deviceName || 'Perangkat Android', 120);
     const { rawToken, expiresAt } = createUserSession(user, MOBILE_SESSION_DAYS * 24 * 60 * 60 * 1000);
     audit(user.id, 'LOGIN_MOBILE', 'SESSION', '', '', { deviceName }, `Login Android: ${deviceName}`);
@@ -1883,13 +1899,12 @@ app.post('/api/periods/eom', authMiddleware, requirePermission('periods.close'),
   } catch (error) { next(error); }
 });
 
-app.post('/api/periods/:periodMonth/reopen', authMiddleware, requireSuperUser, asyncRoute(async (req, res) => {
+app.post('/api/periods/:periodMonth/reopen', authMiddleware, requireSuperUser, superUserVerificationLimiter, asyncRoute(async (req, res) => {
   if (!hasPermission(req, 'periods.reopen')) throw new AppError('Anda tidak memiliki hak membuka kembali periode.', 403);
   const target = db.prepare("SELECT * FROM accounting_periods WHERE period_month=? AND status='CLOSED'").get(String(req.params.periodMonth));
   const open = getOpenPeriod();
   if (!target || nextPeriodMonth(target.period_month) !== open.period_month) throw new AppError('Hanya periode terakhir sebelum periode terbuka yang dapat dibuka kembali.');
-  const user = assertLocalPasswordUser(db.prepare('SELECT * FROM users WHERE id=? AND active=1').get(req.auth.user.id));
-  if (!user || !verifyPassword(String(req.body.currentPassword || ''), user.password_salt, user.password_hash)) throw new AppError('Password Super User tidak sesuai.', 401);
+  assertSuperUserVerification(req);
   const reason = cleanText(req.body.reason, 500);
   if (!reason) throw new AppError('Alasan membuka kembali periode wajib diisi.');
   const bounds = monthBounds(open.period_month);
@@ -2172,8 +2187,8 @@ app.post('/api/umo/:umoId/settlement', authMiddleware, upload.single('receipt'),
   } catch (error) { next(error); }
 });
 
-app.patch('/api/admin/umo/:umoId', authMiddleware, requireSuperUser, asyncRoute(async (req, res) => {
-  assertCurrentSuperUserPassword(req, req.body.currentPassword);
+app.patch('/api/admin/umo/:umoId', authMiddleware, requireSuperUser, superUserVerificationLimiter, asyncRoute(async (req, res) => {
+  assertSuperUserVerification(req);
   const target = db.prepare('SELECT * FROM operational_advances WHERE id=?').get(req.params.umoId);
   if (!target) throw new AppError('UMO tidak ditemukan.', 404);
   if (!['PENDING','OPEN'].includes(target.status)) {
@@ -2219,11 +2234,11 @@ app.patch('/api/admin/umo/:umoId', authMiddleware, requireSuperUser, asyncRoute(
   res.json({ ok: true, umo: umoPublic(corrected), backupFileName: path.basename(backupPath), balance: userBalance(target.user_id) });
 }));
 
-app.delete('/api/admin/umo/:umoId', authMiddleware, requireSuperUser, asyncRoute(async (req, res) => {
+app.delete('/api/admin/umo/:umoId', authMiddleware, requireSuperUser, superUserVerificationLimiter, asyncRoute(async (req, res) => {
   if (String(req.body.confirmation || '').trim().toUpperCase() !== 'HAPUS UMO') {
     throw new AppError('Ketik HAPUS UMO untuk mengonfirmasi penghapusan.');
   }
-  assertCurrentSuperUserPassword(req, req.body.currentPassword);
+  assertSuperUserVerification(req);
   const target = db.prepare('SELECT * FROM operational_advances WHERE id=?').get(req.params.umoId);
   if (!target) throw new AppError('UMO tidak ditemukan.', 404);
   if (!['PENDING','OPEN','REJECTED'].includes(target.status)) {
@@ -2495,7 +2510,7 @@ app.post('/api/admin/users', authMiddleware, requirePermission('users.manage'), 
     if (!name || !/^[a-z0-9._-]{3,40}$/.test(username)) throw new AppError('Nama atau username tidak valid.');
     if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new AppError('Email AXINDO ID tidak valid.');
     if (!['STAFF', 'SPV', 'SUPER_USER'].includes(role)) throw new AppError('Role pengguna tidak valid.');
-    if (access.enabled && role !== 'SUPER_USER') throw new AppError('Akun Staff dan SPV dibuat melalui AXINDO Access. Akun lokal baru hanya untuk Super User darurat.');
+    if (access.enabled) throw new AppError('Akun internal dikelola melalui AXINDO Access. Untuk akun lokal pegawai, gunakan menu User Delegasi.', 403);
     assertPassword(req.body.password);
     const passwordData = hashPassword(req.body.password);
     const id = newId('USR');
@@ -2569,8 +2584,24 @@ function saveApprovalPin(userId, pin, actorId) {
   audit(actorId, 'SET_APPROVAL_PIN', 'USER', user.id, '', '', 'PIN approval dibuat atau diubah');
 }
 
-app.put('/api/admin/users/:userId/approval-pin', authMiddleware, requirePermission('users.manage'), (req, res, next) => {
+app.put('/api/admin/users/:userId/approval-pin', authMiddleware, requirePermission('users.manage'), superUserVerificationLimiter, (req, res, next) => {
   try {
+    const target = db.prepare('SELECT id,role,auth_source,approval_pin_hash FROM users WHERE id=?').get(req.params.userId);
+    if (target?.auth_source === 'ACCESS' && target.role === 'SUPER_USER') {
+      if (req.auth.user.role !== 'SUPER_USER' || req.auth.user.session_auth_source !== 'ACCESS') {
+        throw new AppError('PIN Super User harus dikelola oleh Super User yang masuk melalui AXINDO Access.', 403);
+      }
+      if (target.id === req.auth.user.id) {
+        if (target.approval_pin_hash) assertSuperUserVerification(req);
+        else if (Date.now() - Date.parse(req.auth.sessionCreatedAt) > 15 * 60 * 1000) {
+          throw new AppError('Masuk ulang melalui AXINDO Access sebelum membuat PIN Approval Super User pertama.', 403);
+        }
+      } else if (req.auth.user.approval_pin_hash) {
+        assertSuperUserVerification(req);
+      } else {
+        throw new AppError('Buat PIN Approval Super User milik Anda sebelum mengatur PIN Super User lain.', 403);
+      }
+    }
     saveApprovalPin(req.params.userId, String(req.body.pin || ''), req.auth.user.id);
     res.json({ ok: true });
   } catch (error) { next(error); }
@@ -2881,9 +2912,22 @@ function assertBackupPassword(password) {
   return value;
 }
 
-function assertCurrentSuperUserPassword(req, password) {
-  const user = assertLocalPasswordUser(db.prepare('SELECT * FROM users WHERE id=? AND active=1').get(req.auth.user.id));
-  if (!user || !verifyPassword(String(password || ''), user.password_salt, user.password_hash)) {
+function assertSuperUserVerification(req) {
+  const user = db.prepare("SELECT * FROM users WHERE id=? AND active=1 AND role='SUPER_USER'").get(req.auth.user.id);
+  if (!user) throw new AppError('Akun Super User tidak aktif.', 403);
+  if (user.auth_source === 'ACCESS') {
+    if (req.auth.user.session_auth_source !== 'ACCESS') throw new AppError('Masuk kembali melalui AXINDO Access.', 403);
+    if (!user.approval_pin_hash || !user.approval_pin_salt) {
+      throw new AppError('Atur PIN Approval akun Super User di menu Pengguna sebelum melanjutkan.', 409);
+    }
+    const pin = String(req.body?.approvalPin || '');
+    if (!/^\d{8}$/.test(pin) || !verifyApprovalPin(pin, user.approval_pin_salt, user.approval_pin_hash)) {
+      throw new AppError('PIN Approval Super User tidak sesuai.', 403);
+    }
+    return;
+  }
+  assertLocalPasswordUser(user);
+  if (!verifyPassword(String(req.body?.currentPassword || ''), user.password_salt, user.password_hash)) {
     throw new AppError('Password Super User tidak sesuai.', 401);
   }
 }
@@ -3068,9 +3112,9 @@ const fullBackupUpload = multer({
   fileFilter: (_req, file, callback) => callback(null, String(file.originalname || '').toLowerCase().endsWith('.kkbackup'))
 });
 
-app.post('/api/admin/full-backup/export', authMiddleware, requireSuperUser, (req, res, next) => {
+app.post('/api/admin/full-backup/export', authMiddleware, requireSuperUser, superUserVerificationLimiter, (req, res, next) => {
   try {
-    assertCurrentSuperUserPassword(req, req.body.currentPassword);
+    assertSuperUserVerification(req);
     const password = assertBackupPassword(req.body.backupPassword);
     const result = createFullBackupBuffer(password, req.auth.user.id, 'export');
     const fileName = `Kas_Kecil_Lengkap_${result.stamp}.kkbackup`;
@@ -3081,11 +3125,11 @@ app.post('/api/admin/full-backup/export', authMiddleware, requireSuperUser, (req
   } catch (error) { next(error); }
 });
 
-app.post('/api/admin/full-backup/restore', authMiddleware, requireSuperUser, fullBackupUpload.single('backupFile'), asyncRoute(async (req, res) => {
+app.post('/api/admin/full-backup/restore', authMiddleware, requireSuperUser, superUserVerificationLimiter, fullBackupUpload.single('backupFile'), asyncRoute(async (req, res) => {
   if (String(req.body.confirmation || '').trim().toUpperCase() !== 'PULIHKAN SELURUH DATA') {
     throw new AppError('Ketik PULIHKAN SELURUH DATA untuk mengonfirmasi restore.');
   }
-  assertCurrentSuperUserPassword(req, req.body.currentPassword);
+  assertSuperUserVerification(req);
   const password = assertBackupPassword(req.body.backupPassword);
   if (!req.file?.buffer) throw new AppError('Pilih file backup lengkap berformat .kkbackup.');
   const payload = decryptedBackupPayload(req.file.buffer, password);
@@ -3150,14 +3194,11 @@ app.get('/api/admin/database/backups/:fileName', authMiddleware, requireSuperUse
   });
 });
 
-app.post('/api/admin/database/clear', authMiddleware, requireSuperUser, asyncRoute(async (req, res) => {
+app.post('/api/admin/database/clear', authMiddleware, requireSuperUser, superUserVerificationLimiter, asyncRoute(async (req, res) => {
   if (String(req.body.confirmation || '').trim().toUpperCase() !== 'HAPUS DATA TRANSAKSI') {
     throw new AppError('Ketik HAPUS DATA TRANSAKSI untuk mengonfirmasi reset.');
   }
-  const user = assertLocalPasswordUser(db.prepare('SELECT * FROM users WHERE id=? AND active=1').get(req.auth.user.id));
-  if (!user || !verifyPassword(String(req.body.currentPassword || ''), user.password_salt, user.password_hash)) {
-    throw new AppError('Password Super User tidak sesuai.', 401);
-  }
+  assertSuperUserVerification(req);
 
   const tableOrder = [
     'request_idempotency', 'approval_requests', 'approvals', 'transaction_corrections', 'umo_allocations',

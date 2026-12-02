@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 
 const runtime = fs.mkdtempSync(path.join(os.tmpdir(), 'kas-kecil-delegasi-'));
@@ -17,6 +18,7 @@ const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta', dateSt
 const month = date.slice(0, 7);
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
 let child;
+let accessStub;
 
 async function start() {
   child = spawn(process.execPath, ['src/server.js'], { env, stdio: 'inherit' });
@@ -212,13 +214,51 @@ try {
   db.close();
 
   await stop();
+  accessStub = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const request = JSON.parse(Buffer.concat(chunks).toString());
+    assert.equal(req.url, '/api/auth/handoff/exchange');
+    assert.equal(request.audience, 'kas-kecil');
+    assert.equal(request.code, 'c'.repeat(42));
+    assert.equal(request.verifier, 'v'.repeat(44));
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      audience: 'kas-kecil', identity: { subject: 'test-super-axindo', email: 'super@example.test', username: 'sso.super', name: 'Admin AXINDO' },
+      groups: ['AXINDO - KAS KECIL - SUPER USER']
+    }));
+  }).listen(0, '127.0.0.1');
+  await once(accessStub, 'listening');
   env.ACCESS_HANDOFF_ENABLED = 'true';
+  env.ACCESS_PORTAL_INTERNAL_URL = 'http://127.0.0.1:' + accessStub.address().port;
   await start();
   await login('staffsatu', 'Pegawai12345', 'LOCAL', 403);
-  await login('admin', 'Admin12345');
-  assert.equal((await login(config.username, 'ResetSementara147', 'DELEGATE')).value.user.authSource, 'DELEGATE');
-  console.log(JSON.stringify({ checks: 'passed', delegations: true, staffScoped: true, balanceConserved: true, secondApproval: true, localDelegationWithSso: true }));
+  await login('admin', 'Admin12345', 'LOCAL', 403);
+  await login('admin', 'Admin12345', 'PERSONAL', 403);
+  await get('/api/bootstrap', admin, 401);
+  await post('/api/mobile/auth/login', '', { username: 'admin', password: 'Admin12345' }, 403);
+  const personal = await login(config.username, 'ResetSementara147', 'PERSONAL');
+  assert.equal(personal.value.user.authSource, 'DELEGATE');
+  await post('/api/admin/full-backup/export', personal.cookie, { approvalPin: '52984631', backupPassword: 'Backup1234' }, 403);
+  const axi = await call('/api/auth/access/complete', { method: 'POST', body: { code: 'c'.repeat(42), verifier: 'v'.repeat(44) } });
+  const ssoAdmin = axi.cookie;
+  assert.equal(axi.value.user.authSource, 'ACCESS');
+  assert.equal(axi.value.user.role, 'SUPER_USER');
+  assert.equal((await get('/api/bootstrap', ssoAdmin)).config.auth.localLoginEnabled, false);
+  await post('/api/admin/users', ssoAdmin, { name: 'Non SSO', username: 'nonsso', role: 'SUPER_USER', password: 'Admin12345' }, 403);
+  await post('/api/admin/full-backup/export', ssoAdmin, { currentPassword: 'Admin12345', backupPassword: 'Backup1234' }, 409);
+  const pinRoute = '/api/admin/users/' + axi.value.user.userId + '/approval-pin';
+  await put(pinRoute, ssoAdmin, { pin: '52984631' });
+  await put(pinRoute, ssoAdmin, { pin: '84375016' }, 403);
+  await put(pinRoute, ssoAdmin, { pin: '84375016', approvalPin: '52984631' });
+  await post('/api/admin/full-backup/export', ssoAdmin, { approvalPin: '00000000', backupPassword: 'Backup1234' }, 403);
+  const backup = await post('/api/admin/full-backup/export', ssoAdmin, { approvalPin: '84375016', backupPassword: 'Backup1234' });
+  assert.match(backup.subarray(0, 10).toString(), /^KKBACKUP/);
+  await post('/api/admin/database/clear', ssoAdmin, { approvalPin: '84375016', confirmation: 'HAPUS DATA TRANSAKSI' });
+  console.log(JSON.stringify({ checks: 'passed', delegations: true, staffScoped: true, balanceConserved: true, secondApproval: true,
+    personalLoginWithSso: true, emergencyLoginBlocked: true, adminMaintenanceWithSsoAndPin: true }));
 } finally {
   await stop();
+  if (accessStub) await new Promise(resolve => accessStub.close(resolve));
   fs.rmSync(runtime, { recursive: true, force: true });
 }
